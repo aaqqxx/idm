@@ -154,6 +154,7 @@ class YtDlpDownloader:
             "concurrent_fragment_downloads": max(1, self.opts.max_connections),
             "socket_timeout": int(self.opts.idle_timeout) or 30,
             "overwrites": True,
+            "proxy": self._ydl_proxy(),
             "restrictfilenames": False,
             "windowsfilenames": os.name == "nt",
             # Keep intermediate files predictable and clean.
@@ -205,6 +206,12 @@ class YtDlpDownloader:
     def _single_stream_selector(self) -> str:
         height = f"[height<={self.opts.prefer_height}]" if self.opts.prefer_height else ""
         return f"b{height}/best{height}/best"
+
+    def _ydl_proxy(self) -> str:
+        # yt-dlp accepts the same proxy URL; an empty string would confuse it,
+        # so pass None when no proxy is configured.
+        proxy = (self.opts.proxy or "").strip()
+        return proxy or None
 
     def _output_template(self) -> str:
         # Name the file from the real video title; yt-dlp appends the real

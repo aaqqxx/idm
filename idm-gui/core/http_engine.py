@@ -68,13 +68,59 @@ class Span:
         return cls(int(d["start"]), int(d["end"]), int(d.get("done", 0)))
 
 
+def _proxy_handler(proxy: str):
+    """Build a urllib handler for an http(s) or socks5 proxy URL.
+
+    Returns ``None`` for an empty proxy so callers can connect directly. A
+    socks proxy without PySocks installed raises a clear, actionable error
+    instead of failing deep inside urllib.
+    """
+    proxy = (proxy or "").strip()
+    if not proxy:
+        return None
+    scheme = proxy.split("://", 1)[0].lower() if "://" in proxy else "http"
+    if scheme in ("http", "https"):
+        # Both secure and plain targets go through the same proxy URL.
+        return urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    if scheme.startswith("socks"):
+        try:
+            import socks  # noqa: F401  (PySocks)
+            import sockshandler
+
+            return sockshandler.SocksiPyHandler(*_parse_socks(proxy))
+        except ImportError as exc:  # noqa: BLE001
+            raise DownloadError(
+                "使用 SOCKS 代理需要 PySocks：请运行 pip install pysocks"
+            ) from exc
+    raise DownloadError(f"不支持的代理协议：{proxy}")
+
+
+def _parse_socks(proxy: str):
+    # socks5://[user:pass@]host:port  -> (SOCKS5, host, port, rdns, user, pass)
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(proxy)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 1080
+    user = parsed.username
+    password = parsed.password
+    return (host, port, user, password)
+
+
 def build_opener(opts: DownloadOptions) -> urllib.request.OpenerDirector:
-    """Build an opener carrying the configured headers, cookies and auth."""
+    """Build an opener carrying the configured proxy, headers, cookies and auth."""
     handlers: list = []
     if opts.username:
         # Basic auth is only attached when the URL actually challenges us, so
         # credentials are not leaked to unrelated hosts.
         handlers.append(_BasicAuthHandler(opts.username, opts.password))
+
+    # Route all requests through the configured proxy. urllib handles http and
+    # https proxy URLs natively; a socks5:// URL needs the optional PySocks
+    # package, which _proxy_handler checks for and reports clearly.
+    proxy_handler = _proxy_handler(opts.proxy)
+    if proxy_handler is not None:
+        handlers.append(proxy_handler)
 
     opener = urllib.request.build_opener(*handlers)
     opener.addheaders = [

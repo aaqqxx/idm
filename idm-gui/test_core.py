@@ -1157,6 +1157,73 @@ def test_video_page_routing() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+def test_proxy_support() -> None:
+    print("\n[20] proxy support for HTTP and yt-dlp engines")
+    from core.http_engine import build_opener
+    from core.ytdlp_engine import YtDlpDownloader
+
+    # Empty proxy still builds a plain opener that can reach a local server.
+    server, url = start_server(b"x" * 4096)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        op = build_opener(DownloadOptions())
+        with op.open(url, timeout=10) as resp:
+            body = resp.read()
+            check("direct opener works", body == b"x" * 4096,
+                  f"got {len(body)} bytes")
+
+        # An http proxy must see the absolute URL (that is how an HTTP
+        # proxy forwards). Stand up a logging proxy and point the opener
+        # at it.
+        seen = []
+
+        class LoggingProxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "5")
+                self.end_headers()
+                self.wfile.write(b"hello")
+
+            def log_message(self, *a):
+                pass
+
+        proxy_srv = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), LoggingProxy)
+        pport = proxy_srv.server_address[1]
+        threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+        try:
+            op = build_opener(
+                DownloadOptions(proxy=f"http://127.0.0.1:{pport}"))
+            with op.open("http://example.test/file.bin", timeout=10) as resp:
+                check("request went through proxy",
+                      seen == ["http://example.test/file.bin"], f"seen={seen}")
+                check("proxied body readable", resp.read() == b"hello")
+        finally:
+            proxy_srv.shutdown()
+
+        # Unsupported scheme reports clearly instead of failing in urllib.
+        try:
+            build_opener(DownloadOptions(proxy="ftp://127.0.0.1:21"))
+            check("bad scheme rejected", False, "no error raised")
+        except Exception as exc:  # noqa: BLE001
+            check("bad scheme rejected", "代理" in str(exc), str(exc)[:60])
+
+        # yt-dlp gets the URL verbatim, or None when unset.
+        dest = os.path.join(workdir, "v.mp4")
+        eng = YtDlpDownloader(
+            "https://x/y", dest,
+            DownloadOptions(proxy="http://127.0.0.1:7890"))
+        check("ytdl proxy passes through",
+              eng._ydl_proxy() == "http://127.0.0.1:7890")
+        eng2 = YtDlpDownloader("https://x/y", dest, DownloadOptions())
+        check("ytdl empty proxy is None", eng2._ydl_proxy() is None)
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -1178,6 +1245,7 @@ def main() -> int:
     test_settings_roundtrip()
     test_task_export_import()
     test_video_page_routing()
+    test_proxy_support()
     test_http_high_concurrency()
     test_manager_persistence()
 

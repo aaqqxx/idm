@@ -90,6 +90,9 @@ class DownloadOptions:
     username: str = ""
     password: str = ""
     user_agent: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) IDM-GUI/1.0"
+    # HTTP/SOCKS proxy for every request, e.g. "http://127.0.0.1:7890" (Clash)
+    # or "socks5://127.0.0.1:1080". Empty means a direct connection.
+    proxy: str = ""
 
 
 @dataclass

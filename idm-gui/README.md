@@ -89,6 +89,16 @@ cancellation, and resume (including rejecting a file whose MDTM changed).
 - Task import/export (`??` menu): move unfinished tasks to another machine.
 - Per-task and global progress reporting at 800 ms refresh intervals.
 
+## Using a proxy (Clash and friends)
+
+Open `?? -> ?? -> ??` and enter the address, e.g.
+`http://127.0.0.1:7890` for Clash's default HTTP proxy, or a
+`socks5://127.0.0.1:1080` URL. Leave it empty for a direct connection.
+Every engine honors it: segmented HTTP/FTP, HLS/DASH, and yt-dlp video
+pages (including DNS -- a tunneled proxy resolves blocked domains that your
+local DNS would poison). SOCK5 needs the optional `pysocks` package:
+`pip install pysocks`.
+
 ## Give it to someone else
 
 Easiest: run `python build_dist.py` here. It packs everything into

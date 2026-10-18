@@ -343,6 +343,7 @@ class DownloadWindow(QMainWindow):
             username=opts.username,
             password=opts.password,
             user_agent=opts.user_agent,
+            proxy=opts.proxy,
         )
 
     def selected_task(self) -> Task | None:

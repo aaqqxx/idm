@@ -268,8 +268,11 @@ class OptionsDialog(QDialog):
         self.referer = QLineEdit(options.referer)
         self.referer.setPlaceholderText("部分 CDN 要求 Referer")
         self.user_agent = QLineEdit(options.user_agent)
+        self.proxy = QLineEdit(options.proxy)
+        self.proxy.setPlaceholderText("如 http://127.0.0.1:7890（Clash 默认），留空直连")
         net_form.addRow("Referer:", self.referer)
         net_form.addRow("User-Agent:", self.user_agent)
+        net_form.addRow("代理:", self.proxy)
         self.resume = QCheckBox("启用断点续传")
         self.resume.setChecked(options.enable_resume)
         net_form.addRow(self.resume)
@@ -292,6 +295,7 @@ class OptionsDialog(QDialog):
         options.max_bytes_per_second = self.speed_limit.value() * 1024
         options.referer = self.referer.text().strip()
         options.user_agent = self.user_agent.text().strip() or options.user_agent
+        options.proxy = self.proxy.text().strip()
         options.enable_resume = self.resume.isChecked()
         quality = {0: 0, 1: 1080, 2: 720, 3: 480, 4: 360}[self.quality.currentIndex()]
         options.prefer_height = quality
