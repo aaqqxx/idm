@@ -170,28 +170,57 @@ class FTPDownloader:
             return sum(s.length for s in self._spans)
 
     def _claim(self, worker_id: int) -> Optional[Span]:
-        """Take the largest unowned incomplete span, splitting it when oversized.
+        """Take the largest unowned incomplete span, whole.
+
+        Splitting happens exactly once per span, in ``_split_plan`` when the
+        plan is first built, so a large file is handed out as a handful of big
+        contiguous ranges (one streaming session each) rather than being
+        shredded at claim time into fragments that each need a fresh control
+        plus data connection pair.
 
         The span is marked as owned before it is returned: without that, two
         workers can stream the same range and both write to it, which inflates
         the output and corrupts it.
         """
-        while True:
-            with self._lock:
-                candidates = [
-                    s for s in self._spans if not s.complete and not s.owner
-                ]
-                if not candidates:
-                    return None
-                span = max(candidates, key=lambda s: s.remaining)
-                if span.remaining > MIN_SPLIT * 2:
-                    half = span.remaining // 2
-                    tail = Span(span.start + span.done + half, span.end)
-                    span.end = span.start + span.done + half - 1
-                    self._spans.append(tail)
-                    continue
-                span.owner = worker_id
-                return span
+        with self._lock:
+            candidates = [
+                s for s in self._spans if not s.complete and not s.owner
+            ]
+            if not candidates:
+                return None
+            span = max(candidates, key=lambda s: s.remaining)
+            span.owner = worker_id
+            return span
+
+    def _split_plan(self) -> None:
+        """Pre-divide large unowned spans so free workers have something to take.
+
+        Called once after the initial plan is built (and never on the hot
+        path): each span bigger than one fair share of the remaining work is
+        halved until every piece is a fair share or smaller. Every piece stays
+        large, and no span is ever touched while owned, so writers cannot
+        overlap.
+        """
+        with self._lock:
+            remaining = sum(s.remaining for s in self._spans if not s.complete)
+            workers = max(1, int(self.opts.max_connections or 1))
+            fair = max(
+                remaining // workers,
+                MIN_SPLIT * 2,
+                int(getattr(self.opts, "min_work_unit", 0) or 0),
+            )
+            changed = True
+            while changed:
+                changed = False
+                for span in list(self._spans):
+                    if span.complete or span.owner:
+                        continue
+                    if span.remaining > fair * 2:
+                        half = span.remaining // 2
+                        tail = Span(span.start + span.done + half, span.end)
+                        span.end = span.start + span.done + half - 1
+                        self._spans.append(tail)
+                        changed = True
 
     def _release(self, span: Span) -> None:
         """Give a span back so another worker can retry it."""
@@ -354,6 +383,11 @@ class FTPDownloader:
 
         self._downloaded = resume_bytes
         self._last_bytes = resume_bytes
+
+        # Split once, up front: each large span becomes a handful of fair-share
+        # pieces that a free worker can claim whole. No splitting happens on
+        # the hot path afterwards.
+        self._split_plan()
 
         threads: list[threading.Thread] = []
         stop = threading.Event()

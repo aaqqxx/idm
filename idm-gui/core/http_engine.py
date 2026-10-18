@@ -226,11 +226,15 @@ class HttpDownloader:
             completed = self._downloaded
             segments = len(self._spans)
             finished = sum(1 for s in self._spans if s.complete)
+            # total is computed here instead of via self.total: that property
+            # would take self._lock again while we already hold it.
+            total = sum(s.length for s in self._spans)
+            active = self._active
         self.on_progress(
             Progress(
                 completed=completed,
-                total=self.total,
-                active=self._active,
+                total=total,
+                active=active,
                 speed=self._sample_speed(),
                 segment=finished,
                 segments=segments,
@@ -255,24 +259,54 @@ class HttpDownloader:
         self._spans.insert(index + 1, tail)
 
     def _claim(self, worker_id: int) -> Optional[Span]:
-        """Take the largest unowned incomplete span, splitting it when oversized.
+        """Take the largest unowned incomplete span, whole.
 
-        The span is marked as owned before it is returned so no other worker
-        can pick it up while this one streams it.
+        Splitting happens exactly once per span, in ``_split_plan`` when the
+        plan is first built, so a large file is handed out as a handful of big
+        contiguous ranges (one streaming request each) rather than being
+        shredded at claim time into thousands of fragments that each need
+        their own TLS handshake.
+
+        When every span is already owned the straggler loop in
+        ``_transfer_all`` may split the largest one, letting a freed worker
+        take half of it.
         """
-        while True:
-            with self._lock:
-                candidates = [
-                    s for s in self._spans if not s.complete
-                ]
-                if not candidates:
-                    return None
-                span = max(candidates, key=lambda s: s.remaining)
-                if span.remaining > MIN_SPLIT * 2:
-                    self._split(span)
-                    continue
-                span.owner = worker_id
-                return span
+        with self._lock:
+            candidates = [
+                s for s in self._spans if not s.complete and not s.owner
+            ]
+            if not candidates:
+                return None
+            span = max(candidates, key=lambda s: s.remaining)
+            span.owner = worker_id
+            return span
+
+    def _split_plan(self) -> None:
+        """Pre-divide large unowned spans so free workers have something to take.
+
+        Called once after the initial plan is built (and never on the hot
+        path): each span bigger than one fair share of the remaining work is
+        halved until every piece is a fair share or smaller. Every piece stays
+        large, and no span is ever touched while owned, so writers cannot
+        overlap.
+        """
+        with self._lock:
+            remaining = sum(s.remaining for s in self._spans if not s.complete)
+            workers = max(1, int(self.opts.max_connections or 1))
+            fair = max(
+                remaining // workers,
+                MIN_SPLIT * 2,
+                int(getattr(self.opts, "min_work_unit", 0) or 0),
+            )
+            changed = True
+            while changed:
+                changed = False
+                for span in list(self._spans):
+                    if span.complete or span.owner:
+                        continue
+                    if span.remaining > fair * 2:
+                        self._split(span)
+                        changed = True
 
     def _release(self, span: Span) -> None:
         """Give a span back so another worker can retry it."""
@@ -413,6 +447,11 @@ class HttpDownloader:
         self._downloaded = resume_bytes
         self._last_bytes = resume_bytes
 
+        # Split once, up front: each large span becomes a handful of fair-share
+        # pieces that a free worker can claim whole. No splitting happens on
+        # the hot path afterwards.
+        self._split_plan()
+
         try:
             self._transfer_all()
             if self._error:
@@ -534,18 +573,28 @@ class HttpDownloader:
             threads.append(thread)
 
         # Periodically split the largest unowned span so stragglers get help.
+        # The floor is one fair share of the remaining work: this never
+        # shreds the plan, and it never touches a span while a worker owns
+        # it, so writers cannot overlap.
         while any(t.is_alive() for t in threads):
             time.sleep(0.5)
             with self._lock:
                 if self._error:
                     break
+                remaining = sum(s.remaining for s in self._spans if not s.complete)
+                workers = max(1, int(self.opts.max_connections or 1))
+                fair = max(
+                    remaining // workers,
+                    MIN_SPLIT * 2,
+                    int(getattr(self.opts, "min_work_unit", 0) or 0),
+                )
                 biggest = max(
                     (s for s in self._spans if not s.complete and not s.owner),
                     key=lambda s: s.remaining,
                     default=None,
                 )
                 capacity = max(1, self.opts.max_connections - self._active)
-                if biggest and capacity > 0 and biggest.remaining > MIN_SPLIT * 2:
+                if biggest and capacity > 0 and biggest.remaining > fair * 2:
                     self._split(biggest)
             self._emit()
 

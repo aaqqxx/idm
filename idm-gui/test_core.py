@@ -856,6 +856,54 @@ def test_dash_resume_after_cancel() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+def test_http_plan_is_not_shredded() -> None:
+    print("\n[14] HTTP plan stays compact for a large file")
+    # Regression guard for the claim-time shredding bug: a naive
+    # "split while span > 128 KB" rule turns a 215 MB file into ~2000
+    # fragments, each costing a fresh TLS handshake on a high-latency link.
+    # Simulate eight workers each repeatedly claiming work until all spans
+    # are gone, then count the plan. A healthy planner yields on the order of
+    # the connection count; a shredding one yields thousands.
+    from core.http_engine import MIN_SPLIT, HttpDownloader
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        opts = DownloadOptions(
+            max_connections=8, hard_cap=16,
+            min_chunk_size=10240, min_work_unit=262144,
+            enable_resume=False,
+        )
+        engine = HttpDownloader.__new__(HttpDownloader)
+        engine.opts = opts
+        engine._lock = threading.Lock()
+        engine._spans = engine._build_spans(225_404_520, 8, None, "", "")
+        engine._split_plan()
+
+        # Eight claim loops, each taking its span whole, exactly as the
+        # worker threads do. A shredding _claim would explode the plan here.
+        claimed = 0
+        for wid in range(1, 9):
+            while True:
+                span = engine._claim(wid)
+                if span is None:
+                    break
+                claimed += 1
+                span.done = span.length  # pretend it streamed fully
+
+        spans = engine._spans
+        smallest = min(s.length for s in spans)
+        check("plan is compact", len(spans) <= 64, f"spans={len(spans)}")
+        check("no tiny fragments", smallest >= MIN_SPLIT,
+              f"smallest={smallest} MIN_SPLIT={MIN_SPLIT}")
+        check("every span got claimed", claimed == len(spans),
+              f"claimed={claimed} spans={len(spans)}")
+        covered = sum(s.length for s in spans)
+        check("plan covers the whole file", covered == 225_404_520,
+              f"covered={covered}")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -871,6 +919,7 @@ def main() -> int:
     test_hls_resume_after_cancel()
     test_hls_resume_rejects_changed_playlist()
     test_dash_resume_after_cancel()
+    test_http_plan_is_not_shredded()
     test_http_high_concurrency()
     test_manager_persistence()
 
