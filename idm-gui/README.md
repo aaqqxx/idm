@@ -48,20 +48,21 @@ The engines are Qt-free, so they can be checked headlessly — real transfers
 against a local HTTP server, no network needed:
 
 ```bash
-python test_core.py    # 40 checks: HTTP, HLS, DASH, task persistence
-python test_ftp.py     # 18 checks: FTP, driven by an in-process FTP server
+python test_core.py    # 45 checks: HTTP, HLS, DASH, resume, task persistence
+python test_ftp.py     # 28 checks: FTP, driven by an in-process FTP server
 ```
 
 `test_core.py` covers formatting, filename derivation, HLS and DASH parsing,
 real segmented HTTP downloads verified byte-for-byte (including a
 high-concurrency case that catches span double-writes), an end-to-end HLS
-stream assembly, cancellation, and task persistence.
+stream assembly, cancellation, resume after cancellation, refusal to resume
+against a changed remote file, and task persistence.
 
 `test_ftp.py` runs against a purpose-built in-process FTP server
 (`test_ftp_server.py`) that can inject faults. It covers single and parallel
 session transfers, REST-based seeking, retry after both a rejected command and
-a mid-stream disconnect, authentication failure, the explicit FTPS refusal, and
-cancellation.
+a mid-stream disconnect, authentication failure, the explicit FTPS refusal,
+cancellation, and resume (including rejecting a file whose MDTM changed).
 
 ## Features
 
@@ -77,5 +78,9 @@ cancellation.
 
 - Tasks persist in ``~/.idm-gui/tasks.json``; partial files use a ``.part``
   suffix next to the destination and checkpoints live in ``.checkpoints``.
+- HTTP/HTTPS and FTP both resume an interrupted transfer: the checkpoint records
+  each byte span, and the remote object's validator (``ETag``/``Last-Modified``
+  for HTTP, ``MDTM`` for FTP) must still match, otherwise the staged bytes are
+  discarded and the file is fetched again from the start.
 - ``ftps://`` is rejected explicitly; only plain ``ftp://`` is supported.
 - AES-128 HLS segments require the optional ``cryptography`` package.

@@ -47,6 +47,7 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
 
     payload = b""
     served_ranges = 0
+    last_modified = "Wed, 01 Jan 2026 00:00:00 GMT"
     lock = threading.Lock()
 
     def log_message(self, *args):  # silence the default stderr logging
@@ -56,6 +57,7 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Last-Modified", self.last_modified)
         self.send_header("Content-Length", str(length))
         for key, value in (extra or {}).items():
             self.send_header(key, value)
@@ -341,6 +343,7 @@ class SlowRangeHandler(http.server.BaseHTTPRequestHandler):
     payload = b""
     chunk = 32 * 1024
     delay = 0.05
+    last_modified = "Wed, 01 Jan 2026 00:00:00 GMT"
 
     def log_message(self, *args):
         pass
@@ -349,6 +352,7 @@ class SlowRangeHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(len(self.payload)))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Last-Modified", self.last_modified)
         self.end_headers()
 
     def do_GET(self):  # noqa: N802
@@ -362,6 +366,7 @@ class SlowRangeHandler(http.server.BaseHTTPRequestHandler):
             chunk = self.payload[start : end + 1]
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(self.payload)}")
+            self.send_header("Last-Modified", self.last_modified)
             self.send_header("Content-Length", str(len(chunk)))
             self.end_headers()
             sent = 0
@@ -492,6 +497,117 @@ def test_http_high_concurrency() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+def test_http_resume() -> None:
+    print("\n[9] HTTP resume after cancellation")
+    payload = bytes((i * 7 + 13) % 251 for i in range(2 * 1024 * 1024))
+    SlowRangeHandler.payload = payload
+    SlowRangeHandler.chunk = 32 * 1024
+    SlowRangeHandler.delay = 0.05
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowRangeHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/file.bin"
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.http_engine import HttpDownloader
+
+        dest = os.path.join(workdir, "file.bin")
+        options = DownloadOptions(
+            max_connections=2, hard_cap=4,
+            min_chunk_size=256 * 1024, min_work_unit=256 * 1024,
+            enable_resume=True,
+        )
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.4)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        aborted = False
+        try:
+            HttpDownloader(url, dest, options, should_cancel=cancelled.is_set).run()
+        except Exception:
+            aborted = True
+        check("first attempt cancelled", aborted, "first run completed")
+        check("nothing published yet", not os.path.exists(dest), "file exists")
+        check("staged file kept", os.path.exists(dest + ".part"), "no .part")
+
+        # Resume against a fast server.
+        SlowRangeHandler.delay = 0.0
+        resumed = HttpDownloader(
+            url, dest,
+            DownloadOptions(max_connections=4, hard_cap=8,
+                            min_chunk_size=256 * 1024,
+                            min_work_unit=256 * 1024,
+                            enable_resume=True),
+        )
+        resumed.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("resumed file is correct", got == payload,
+              f"len={len(got)} want={len(payload)}")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_http_resume_rejects_changed_file() -> None:
+    print("\n[10] HTTP resume refuses a file that changed underneath")
+    payload = bytes((i * 7 + 13) % 251 for i in range(1024 * 1024))
+    SlowRangeHandler.payload = payload
+    SlowRangeHandler.chunk = 16 * 1024
+    SlowRangeHandler.delay = 0.05
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowRangeHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/file.bin"
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.http_engine import HttpDownloader
+
+        dest = os.path.join(workdir, "file.bin")
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.35)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        try:
+            HttpDownloader(
+                url, dest,
+                DownloadOptions(max_connections=2, hard_cap=4,
+                                min_chunk_size=256 * 1024,
+                                min_work_unit=256 * 1024,
+                                enable_resume=True),
+                should_cancel=cancelled.is_set,
+            ).run()
+        except Exception:
+            pass
+
+        # The remote object changes; its Last-Modified validator no longer
+        # matches, so the stale staged bytes must be discarded.
+        replacement = bytes((i * 11 + 5) % 241 for i in range(1024 * 1024))
+        SlowRangeHandler.payload = replacement
+        SlowRangeHandler.last_modified = "Thu, 02 Feb 2026 02:02:02 GMT"
+        SlowRangeHandler.delay = 0.0
+
+        HttpDownloader(
+            url, dest,
+            DownloadOptions(max_connections=4, hard_cap=8,
+                            min_chunk_size=256 * 1024,
+                            min_work_unit=256 * 1024,
+                            enable_resume=True),
+        ).run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("restarted cleanly on changed file", got == replacement,
+              f"len={len(got)} want={len(replacement)}")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -502,6 +618,8 @@ def main() -> int:
     test_hls_download()
     test_http_cancellation()
     test_http_many_spans_integrity()
+    test_http_resume()
+    test_http_resume_rejects_changed_file()
     test_http_high_concurrency()
     test_manager_persistence()
 

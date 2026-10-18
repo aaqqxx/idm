@@ -281,8 +281,10 @@ class HttpDownloader:
 
     def _complete(self, span: Span) -> None:
         with self._lock:
-            if span not in self._spans:
-                self._spans.remove(span)
+            # Keep the span in the list: it is the record of which byte ranges
+            # are done, and the checkpoint relies on that. _claim skips
+            # completed spans, so it is never handed out again.
+            span.owner = 0
 
     def _fail(self, span: Span, message: str) -> None:
         with self._lock:
@@ -465,13 +467,26 @@ class HttpDownloader:
                     spans = []
                     break
             if spans:
-                # Fill any gap left by a span list that no longer covers the
-                # whole file (e.g. the plan changed).
-                covered = sum(s.length for s in spans)
-                if covered < size:
-                    spans.append(Span(sum(s.length for s in spans), size - 1))
+                # Normalise so the restored spans cover exactly [0, size):
+                # drop anything past the end and fill any gap, so a partially
+                # corrupt checkpoint cannot leave holes in the output.
                 spans.sort(key=lambda s: s.start)
-                return spans
+                normalised: list[Span] = []
+                cursor = 0
+                for s in spans:
+                    if s.end >= size:
+                        s.end = size - 1
+                    if s.start > cursor:
+                        normalised.append(Span(cursor, s.start - 1))
+                    elif s.start < cursor:
+                        s.start = cursor
+                        if s.start > s.end:
+                            continue
+                    normalised.append(s)
+                    cursor = s.end + 1
+                if cursor < size:
+                    normalised.append(Span(cursor, size - 1))
+                return normalised
 
         count = max(1, count)
         chunk = size // count

@@ -43,6 +43,8 @@ class FTPTestServer:
         self.refuse_login = False
         self.throttle = 0           # bytes to send per chunk (0 = no limit)
         self.chunk_delay = 0.0     # seconds to pause between chunks
+        self.mdtm = "20260101000000"  # modification marker; tests can change it
+        self.supports_mdtm = True
 
         self._lock = threading.Lock()
         self._active_retr = 0
@@ -142,6 +144,14 @@ class FTPTestServer:
                         self._send(conn, "530 not logged in")
                         continue
                     self._send(conn, f"213 {len(self.payload)}")
+                elif verb == "MDTM":
+                    if not authed:
+                        self._send(conn, "530 not logged in")
+                        continue
+                    if not self.supports_mdtm:
+                        self._send(conn, "502 command not implemented")
+                    else:
+                        self._send(conn, f"213 {self.mdtm}")
                 elif verb == "REST":
                     try:
                         rest_offset = int(arg)

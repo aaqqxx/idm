@@ -219,10 +219,172 @@ def test_cancellation() -> None:
             raised = True
         check("cancellation stops the transfer", raised, "transfer ran to completion")
         check("no file published", not os.path.exists(dest), "file exists")
-        # FTP has no checkpoint, so the staging file must be discarded rather
-        # than left behind for a later run to trust.
-        check("staging file removed", not os.path.exists(dest + ".part"),
-              "staging file left behind")
+        # The staged file is kept so the task can be resumed.
+        check("staged file kept for resume", os.path.exists(dest + ".part"),
+              "no .part")
+    finally:
+        server.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+
+def test_resume_after_cancel() -> None:
+    print("\n[8] FTP resume after cancellation")
+    payload = bytes((i * 7 + 13) % 251 for i in range(2 * 1024 * 1024))
+    server = FTPTestServer(payload)
+    server.throttle = 32 * 1024
+    server.chunk_delay = 0.05
+    workdir = tempfile.mkdtemp(prefix="idmgui-ftptest-")
+    try:
+        dest = os.path.join(workdir, "file.bin")
+        options = DownloadOptions(
+            max_connections=2, hard_cap=4,
+            min_chunk_size=256 * 1024, min_work_unit=256 * 1024,
+            enable_resume=True,
+        )
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.4)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        engine = FTPDownloader(
+            server.url(), dest, options, should_cancel=cancelled.is_set
+        )
+        aborted = False
+        try:
+            engine.run()
+        except Exception:
+            aborted = True
+        check("first attempt cancelled", aborted, "first run completed")
+        check("nothing published yet", not os.path.exists(dest), "file exists")
+
+        part = dest + ".part"
+        check("staged file kept for resume", os.path.exists(part), "no .part")
+        ckpts = os.listdir(os.path.join(workdir, ".checkpoints"))
+        check("checkpoint written", len(ckpts) == 1, f"checkpoints={ckpts}")
+        staged = os.path.getsize(part) if os.path.exists(part) else 0
+        check("partial data present", 0 < staged <= len(payload),
+              f"staged={staged}")
+
+        # Resume with a fast, unthrottled server.
+        server.throttle = 0
+        server.chunk_delay = 0.0
+        before = server.retr_calls
+        resumed = FTPDownloader(
+            server.url(), dest,
+            DownloadOptions(max_connections=4, hard_cap=8,
+                            min_chunk_size=256 * 1024,
+                            min_work_unit=256 * 1024,
+                            enable_resume=True),
+        )
+        resumed.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("resumed file is correct", got == payload,
+              f"len={len(got)} want={len(payload)}")
+        check("checkpoint cleared after success",
+              not os.listdir(os.path.join(workdir, ".checkpoints")),
+              "checkpoint survived")
+        check("staged file renamed away", not os.path.exists(part), ".part remains")
+    finally:
+        server.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_resume_rejects_changed_file() -> None:
+    print("\n[9] FTP resume refuses a file that changed underneath")
+    payload = bytes((i * 7 + 13) % 251 for i in range(2 * 1024 * 1024))
+    server = FTPTestServer(payload)
+    server.throttle = 32 * 1024
+    server.chunk_delay = 0.05
+    workdir = tempfile.mkdtemp(prefix="idmgui-ftptest-")
+    try:
+        dest = os.path.join(workdir, "file.bin")
+        options = DownloadOptions(
+            max_connections=2, hard_cap=4,
+            min_chunk_size=256 * 1024, min_work_unit=256 * 1024,
+            enable_resume=True,
+        )
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.4)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        engine = FTPDownloader(
+            server.url(), dest, options, should_cancel=cancelled.is_set
+        )
+        try:
+            engine.run()
+        except Exception:
+            pass
+
+        # The remote file is replaced: the validator must no longer match, so
+        # the stale staged bytes are discarded rather than mixed in.
+        server.payload = bytes((i * 11 + 5) % 241 for i in range(2 * 1024 * 1024))
+        server.mdtm = "20260202020202"
+        server.throttle = 0
+        server.chunk_delay = 0.0
+
+        again = FTPDownloader(
+            server.url(), dest,
+            DownloadOptions(max_connections=4, hard_cap=8,
+                            min_chunk_size=256 * 1024,
+                            min_work_unit=256 * 1024,
+                            enable_resume=True),
+        )
+        again.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("restarted cleanly on changed file", got == server.payload,
+              f"len={len(got)} want={len(server.payload)}")
+    finally:
+        server.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_resume_disabled() -> None:
+    print("\n[10] resume can be turned off")
+    payload = bytes(range(256)) * 8192
+    server = FTPTestServer(payload)
+    server.throttle = 32 * 1024
+    server.chunk_delay = 0.05
+    workdir = tempfile.mkdtemp(prefix="idmgui-ftptest-")
+    try:
+        dest = os.path.join(workdir, "file.bin")
+        options = DownloadOptions(
+            max_connections=2, hard_cap=4,
+            min_chunk_size=256 * 1024, min_work_unit=256 * 1024,
+            enable_resume=True,
+        )
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.4)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        try:
+            FTPDownloader(
+                server.url(), dest, options, should_cancel=cancelled.is_set
+            ).run()
+        except Exception:
+            pass
+
+        server.throttle = 0
+        server.chunk_delay = 0.0
+        # With resume disabled the staged file must be ignored and the whole
+        # file fetched again from scratch.
+        run_download(server.url(), dest, max_connections=4, hard_cap=8,
+                     min_chunk_size=256 * 1024, min_work_unit=256 * 1024,
+                     enable_resume=False)
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("file correct with resume off", got == payload,
+              f"len={len(got)} want={len(payload)}")
     finally:
         server.close()
         shutil.rmtree(workdir, ignore_errors=True)
@@ -237,6 +399,9 @@ def main() -> int:
     test_auth_failure()
     test_ftps_rejected()
     test_cancellation()
+    test_resume_after_cancel()
+    test_resume_rejects_changed_file()
+    test_resume_disabled()
 
     print("\n" + "=" * 52)
     if FAILED:

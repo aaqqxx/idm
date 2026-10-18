@@ -21,10 +21,12 @@ from typing import Callable, Optional
 
 from .downloader import (
     Cancelled,
+    Checkpoint,
     DownloadError,
     DownloadOptions,
     Progress,
     RateLimiter,
+    checkpoint_path,
     choose_connections,
 )
 from .http_engine import MIN_SPLIT, Span
@@ -124,6 +126,12 @@ class FTPDownloader:
         self._last_bytes = 0
         self._error: Optional[str] = None
         self._handle = None
+
+        # Filled in by run() once the remote file has been probed.
+        self._ckpt: Optional[Checkpoint] = None
+        self._validator = ""
+        self._total = 0
+        self._last_ckpt = 0.0
 
     def _add_bytes(self, count: int) -> None:
         with self._lock:
@@ -231,9 +239,9 @@ class FTPDownloader:
                 if self.should_cancel():
                     raise Cancelled()
                 if span.complete:
-                    with self._lock:
-                        if span in self._spans:
-                            self._spans.remove(span)
+                    # The span stays in the list: it records which byte ranges
+                    # are done so the checkpoint can describe full coverage on
+                    # resume. _claim skips completed spans.
                     return
                 raise DownloadError("数据不完整")
             except Cancelled:
@@ -258,34 +266,94 @@ class FTPDownloader:
             if self._error is None:
                 self._error = last_error or "FTP 下载失败"
 
-    def run(self) -> None:
-        self._emit("正在探测…")
-        probe = self.pool.connect()
+    def _probe(self) -> tuple[int, str]:
+        """Return ``(size, validator)`` for the remote file.
+
+        ``SIZE`` gives the length; ``MDTM`` gives a modification marker that
+        acts as the validator, so a resume against a changed file is rejected
+        instead of silently mixing old and new bytes.
+
+        ftplib has no ``mdtm`` helper, so the command is sent directly.
+        """
+        ftp = self.pool.connect()
         try:
-            # SIZE is FTP's equivalent of a HEAD request.
-            size = probe.size(self.pool.path)
-            probe.quit()
+            size = ftp.size(self.pool.path)
+            validator = ""
+            try:
+                reply = ftp.sendcmd(f"MDTM {self.pool.path}")
+                if reply.startswith("213"):
+                    validator = reply[3:].strip()
+            except Exception:
+                # MDTM is optional in RFC 959; fall back to size-only checks.
+                validator = ""
+            ftp.quit()
         except ftplib.all_errors as exc:
             try:
-                probe.close()
+                ftp.close()
             except Exception:
                 pass
             raise DownloadError(f"无法读取 FTP 文件信息: {exc}") from exc
+        return int(size or 0), validator
 
+    def _checkpoint(self, force: bool = False) -> None:
+        """Persist span progress so an interruption can be resumed.
+
+        Writes are rate-limited because the state changes on every chunk.
+        """
+        if self._ckpt is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_ckpt < 2.0:
+            return
+        self._last_ckpt = now
+        with self._lock:
+            spans = [s.to_dict() for s in self._spans]
+        try:
+            self._ckpt.save(self.url, self._total, self._validator, spans)
+        except OSError:
+            # Checkpointing is an optimisation; losing it must not abort an
+            # otherwise healthy transfer.
+            pass
+
+    def run(self) -> None:
+        self._emit("正在探测…")
+        size, validator = self._probe()
         if size <= 0:
             raise DownloadError("FTP 服务器未返回文件大小")
+        self._validator = validator
+        self._total = size
 
         count = choose_connections(size, self.opts)
         self.opts.max_connections = max(
             1, min(self.opts.max_connections or 1, self.opts.hard_cap or 32)
         )
-        self._spans = self._build_spans(size, count)
-        self._total = size
 
         os.makedirs(os.path.dirname(self.dest_path) or ".", exist_ok=True)
         work_path = self.dest_path + ".part"
-        self._handle = open(work_path, "wb")
-        self._handle.truncate(size)
+        state_dir = self.opts.state_directory or os.path.join(
+            os.path.dirname(self.dest_path) or ".", ".checkpoints"
+        )
+        self._ckpt = Checkpoint(checkpoint_path(state_dir, self.url, self.dest_path))
+
+        # Resume only makes sense when the staged file survived too; otherwise
+        # the recorded offsets would point at bytes that no longer exist.
+        can_resume = os.path.exists(work_path) and self.opts.enable_resume
+        self._spans = self._build_spans(
+            size, count, self._ckpt if can_resume else None
+        )
+        resume_bytes = sum(s.done for s in self._spans)
+
+        if resume_bytes > 0:
+            self._handle = open(work_path, "r+b")
+            self._handle.truncate(size)
+        else:
+            self._spans = self._build_spans(size, count, None)
+            resume_bytes = 0
+            self._handle = open(work_path, "wb")
+            self._handle.truncate(size)
+
+        self._downloaded = resume_bytes
+        self._last_bytes = resume_bytes
 
         threads: list[threading.Thread] = []
         stop = threading.Event()
@@ -323,22 +391,22 @@ class FTPDownloader:
         while any(t.is_alive() for t in threads):
             time.sleep(0.1)
             self._emit()
+            self._checkpoint()
         for thread in threads:
             thread.join(timeout=5)
 
         if self.should_cancel():
-            # A cancelled transfer must not publish a partial file.
+            # A cancelled transfer keeps its staged file and checkpoint so the
+            # user can resume it; nothing is published under the real name.
+            self._checkpoint(force=True)
             try:
                 self._handle.close()
             except Exception:
                 pass
-            try:
-                os.remove(work_path)
-            except OSError:
-                pass
             raise Cancelled()
 
         if self._error:
+            self._checkpoint(force=True)
             try:
                 self._handle.close()
             except Exception:
@@ -349,12 +417,48 @@ class FTPDownloader:
         os.fsync(self._handle.fileno())
         self._handle.close()
         os.replace(work_path, self.dest_path)
+        self._ckpt.clear()
         self._emit("完成")
 
-    def _build_spans(self, size: int, count: int) -> list[Span]:
+    def _build_spans(
+        self, size: int, count: int, ckpt: Optional[Checkpoint] = None
+    ) -> list[Span]:
+        """Create spans, restoring any work recorded by an earlier attempt."""
+        if ckpt is not None:
+            data = ckpt.load(self.url, size, self._validator)
+            spans: list[Span] = []
+            for entry in data.get("segments", []):
+                try:
+                    spans.append(Span.from_dict(entry))
+                except (KeyError, ValueError, TypeError):
+                    spans = []
+                    break
+            if spans:
+                spans.sort(key=lambda s: s.start)
+                # Normalise so the restored spans cover exactly [0, size):
+                # drop anything past the end and insert spans for any gap, so a
+                # partially corrupt checkpoint cannot leave holes in the file.
+                normalised: list[Span] = []
+                cursor = 0
+                for s in spans:
+                    if s.end >= size:
+                        s.end = size - 1
+                    if s.start > cursor:
+                        normalised.append(Span(cursor, s.start - 1))
+                    elif s.start < cursor:
+                        # Overlapping entries: trim to the uncovered part.
+                        s.start = cursor
+                        if s.start > s.end:
+                            continue
+                    normalised.append(s)
+                    cursor = s.end + 1
+                if cursor < size:
+                    normalised.append(Span(cursor, size - 1))
+                return normalised
+
         count = max(1, count)
         chunk = size // count
-        spans: list[Span] = []
+        spans = []
         offset = 0
         for i in range(count):
             end = size - 1 if i == count - 1 else offset + chunk - 1
