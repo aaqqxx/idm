@@ -85,6 +85,12 @@ type Result struct {
 // ErrAlreadyComplete signals the table had nothing left to do.
 var ErrAlreadyComplete = errors.New("download: transfer already complete")
 
+// ErrRetriesExhausted means every outstanding span burned its retry budget.
+// The transfer is abandoned rather than requeued forever, because a
+// consistently failing peer (a dead host, a stalled FTP data connection) will
+// never make progress.
+var ErrRetriesExhausted = errors.New("download: retries exhausted, transfer abandoned")
+
 // errSegmentReassigned means the scheduler split the span out from under the
 // connection. It is a normal control-flow signal, not a failure.
 var errSegmentReassigned = errors.New("download: segment reassigned")
@@ -104,6 +110,15 @@ type Engine struct {
 	active     int
 	peakActive int
 	retries    int
+
+	// fetcher performs the protocol-specific transfer. It is nil for the
+	// built-in HTTP transport and set when another protocol reuses the
+	// scheduler.
+	fetcher fetcher
+
+	// exhausted marks that every unfinished span ran out of retry budget, so
+	// the transfer can never complete and must fail instead of spinning.
+	exhausted atomic.Bool
 
 	stopCh  chan struct{}
 	stopOne sync.Once
@@ -198,6 +213,9 @@ func (e *Engine) Run(ctx context.Context, size int64) (Result, error) {
 			return Result{}, ctx.Err()
 		case <-e.stopCh:
 			wg.Wait()
+			if e.exhausted.Load() {
+				return Result{}, ErrRetriesExhausted
+			}
 			return e.finish(start, size, live)
 		case <-ticker.C:
 			tp.Tick(time.Now())
@@ -225,6 +243,19 @@ func (e *Engine) Run(ctx context.Context, size int64) (Result, error) {
 }
 
 func (e *Engine) finish(start time.Time, size int64, spawned int) (Result, error) {
+	// Emit a final progress sample. A fast transfer can finish inside one
+	// ticker interval, and a caller that only ever sees periodic samples would
+	// never observe completion.
+	if e.opts.Progress != nil {
+		e.opts.Progress(Progress{
+			Completed: size,
+			Total:     size,
+			Active:    0,
+			Segments:  len(e.table.Segments()),
+			Bytes:     size,
+		})
+	}
+
 	if err := e.sink.Commit(context.Background()); err != nil {
 		return Result{}, err
 	}
@@ -251,6 +282,68 @@ func (e *Engine) limits() Limits {
 
 func (e *Engine) remaining() int64 {
 	return e.table.Size() - e.table.CompletedBytes()
+}
+
+// fetcher performs the protocol-specific byte transfer for one segment. The
+// scheduler (claiming, splitting, retry budgeting, tail stealing) is shared by
+// every protocol; only the wire format differs, so it is isolated behind this
+// interface. Returning errSegmentReassigned tells the scheduler the span was
+// handed off and must not be retried.
+type fetcher interface {
+	// fetch streams the outstanding part of seg into the sink at absolute
+	// offsets, advancing seg as bytes land.
+	fetch(ctx context.Context, slot int, seg *Segment) error
+}
+
+// EngineOptions is the subset of Options the scheduler needs when the
+// transport is supplied externally (e.g. FTP reuses this scheduler).
+type EngineOptions struct {
+	// Connections is the starting pool width. Zero means "derive from size".
+	Connections int
+	MinChunk    int64
+	MinWorkUnit int64
+	MaxRetries  int
+	IdleTimeout time.Duration
+	Throttle    *Throttle
+	Progress    func(Progress)
+	HardCap     int
+	MaxConns    int
+}
+
+// NewEngineWithFetcher wires an Engine over an existing table and a custom
+// transport, letting non-HTTP protocols reuse the segment scheduler.
+func NewEngineWithFetcher(lim EngineOptions, table *SegmentTable, sink Sink, f fetcher) *Engine {
+	if lim.MinChunk <= 0 {
+		lim.MinChunk = 10 * 1024
+	}
+	if lim.MinWorkUnit < lim.MinChunk {
+		lim.MinWorkUnit = 256 * 1024
+	}
+	if lim.MaxRetries <= 0 {
+		lim.MaxRetries = 5
+	}
+	if lim.IdleTimeout <= 0 {
+		lim.IdleTimeout = 30 * time.Second
+	}
+	return &Engine{
+		opts: Options{
+			Connections: lim.Connections,
+			MinChunk:    lim.MinChunk,
+			MinWorkUnit: lim.MinWorkUnit,
+			MaxRetries:  lim.MaxRetries,
+			IdleTimeout: lim.IdleTimeout,
+			Throttle:    lim.Throttle,
+			Progress:    lim.Progress,
+			Engine: EngineConfig{
+				MaxConnections: lim.MaxConns,
+				HardCap:        lim.HardCap,
+			},
+		},
+		table:   table,
+		sink:    sink,
+		fetcher: f,
+		stopCh:  make(chan struct{}),
+	}
 }
 
 func (e *Engine) activeCount() int {
@@ -356,6 +449,15 @@ func (e *Engine) worker(ctx context.Context, slot int) {
 				case <-time.After(time.Second):
 				}
 				e.table.Requeue(seg.ID)
+
+				// If every outstanding span has exhausted its budget, no
+				// amount of requeueing will finish the transfer. Stop rather
+				// than spin forever.
+				if e.table.AllRetriesExhausted(e.opts.MaxRetries) {
+					e.exhausted.Store(true)
+					e.stop()
+					return
+				}
 			}
 			continue
 		}
@@ -367,10 +469,18 @@ func (e *Engine) worker(ctx context.Context, slot int) {
 	}
 }
 
-// fetchSegment issues a Range request for the outstanding part of seg and
+// fetchSegment dispatches to the configured transport.
+func (e *Engine) fetchSegment(ctx context.Context, slot int, seg *Segment) error {
+	if e.fetcher != nil {
+		return e.fetcher.fetch(ctx, slot, seg)
+	}
+	return e.fetchHTTPSegment(ctx, slot, seg)
+}
+
+// fetchHTTPSegment issues a Range request for the outstanding part of seg and
 // streams bytes into the sink at their absolute offset. It aborts when no
 // bytes arrive within IdleTimeout, matching IDM's 30-second stall watchdog.
-func (e *Engine) fetchSegment(ctx context.Context, slot int, seg *Segment) error {
+func (e *Engine) fetchHTTPSegment(ctx context.Context, slot int, seg *Segment) error {
 	start := seg.OffsetAt()
 	end := seg.EndAt()
 	if start > end {

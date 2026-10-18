@@ -48,8 +48,106 @@ func NewHTTPDownloader(
 	}, nil
 }
 
-func NewFTPDownloader() (Downloader, error) {
-	panic("unimplemented")
+// NewFTPDownloader builds a downloader for ftp:// URLs.
+//
+// FTP parallelism comes from REST rather than Range: each connection opens its
+// own control+data pair and restarts the transfer at its own offset. The
+// segment scheduler is the same one the HTTP engine uses.
+func NewFTPDownloader(
+	url string,
+	downloadConfig configs.Download,
+	fileClient file.Client,
+	logger *zap.Logger,
+) (Downloader, error) {
+	return &ftpDownloader{
+		url:    url,
+		cfg:    downloadConfig,
+		files:  fileClient,
+		logger: logger,
+	}, nil
+}
+
+type ftpDownloader struct {
+	url    string
+	cfg    configs.Download
+	files  file.Client
+	logger *zap.Logger
+}
+
+// Download implements Downloader for FTP transfers.
+func (f *ftpDownloader) Download(ctx context.Context, fileName string) (map[string]any, error) {
+	logger := utils.LoggerWithContext(ctx, f.logger).With(
+		zap.String("url", f.url),
+		zap.String("file_name", fileName),
+	)
+
+	eng := f.cfg.Engine.Normalize()
+
+	var lastLog time.Time
+	res, err := download.RunFTP(ctx, download.FTPOptions{
+		URL: f.url,
+
+		MaxConnections: eng.MaxConnections,
+		HardCap:        eng.HardCap,
+		MinChunk:       eng.MinChunkSize,
+		MinWorkUnit:    eng.MinWorkUnit,
+		IdleTimeout:    mustParseDuration(eng.IdleTimeout, 30*time.Second),
+		MaxRetries:     eng.MaxRetries,
+		BufferSize:     eng.BufferSize,
+		DialTimeout:    mustParseDuration(eng.DialTimeout, 15*time.Second),
+
+		NoOverwrite:        eng.NoOverwrite,
+		DisablePreallocate: eng.DisablePreallocate,
+		Throttle:           download.NewThrottle(eng.MaxBytesPerSecond),
+
+		EnableResume:      eng.EnableResume,
+		StateDir:          eng.StateDirectory,
+		CheckpointPathKey: fileName,
+
+		SavePath: fileName,
+
+		Progress: func(p download.Progress) {
+			now := time.Now()
+			if now.Sub(lastLog) < 5*time.Second && p.Completed != p.Total {
+				return
+			}
+			lastLog = now
+			pct := 0.0
+			if p.Total > 0 {
+				pct = float64(p.Completed) / float64(p.Total) * 100
+			}
+			logger.Info("ftp progress",
+				zap.Int64("completed", p.Completed),
+				zap.Int64("total", p.Total),
+				zap.Float64("percent", pct),
+				zap.Int("active", p.Active),
+				zap.Int("segments", p.Segments),
+			)
+		},
+	})
+	if err != nil {
+		logger.With(zap.Error(err)).Error("ftp download failed")
+		return nil, fmt.Errorf("ftp download %s: %w", f.url, err)
+	}
+
+	logger.Info("ftp download complete",
+		zap.Int64("size", res.Size),
+		zap.Int("segments", res.Segments),
+		zap.Int("connections", res.PeakActive),
+		zap.Int("retries", res.Retries),
+		zap.Bool("resumed", res.Resumed),
+		zap.Duration("elapsed", res.Elapsed),
+	)
+
+	return map[string]any{
+		HTTPMetadataKeyContentType: "application/octet-stream",
+		MetadataKeyFileName:        fileName,
+		MetadataKeySize:            res.Size,
+		MetadataKeySegments:        res.Segments,
+		MetadataKeyConnections:     res.PeakActive,
+		MetadataKeyResumed:         res.Resumed,
+		MetadataKeyElapsedMS:       res.Elapsed.Milliseconds(),
+	}, nil
 }
 
 type httpDownloader struct {

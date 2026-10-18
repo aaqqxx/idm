@@ -51,6 +51,7 @@ controller). The constants below are the actual values from that binary.
 | Can't download Referer/Cookie/authed links | `Request` options: headers, Referer, cookies, Basic Auth |
 | Stream downloads need external ffmpeg | Native HLS + DASH with AES-128 decryption |
 | Whole stream pinned in memory | Segments staged on disk: 120 MiB stream ≈ 8 MiB heap |
+| FTP ignored / crashes the worker | Segmented FTP via REST, one session per connection |
 
 ### Adaptive streaming (HLS / DASH)
 
@@ -76,6 +77,29 @@ download:
   engine:
     enable_stream_detection: true
     prefer_height: 0   # 1080 / 720 / ...; 0 = best available
+```
+
+### FTP
+
+`ftp://` URLs are routed to a segmented FTP engine
+(`internal/download/ftp.go`, `ftp_session.go`). Format routing is by URL
+scheme, not the `DownloadType` enum, because that enum is a wire-protocol
+contract shared with clients.
+
+- One **control + data connection pair per worker**: a single FTP control
+  connection serves exactly one data stream, so parallelism means multiple
+  sessions. This matches how IDM's FTP grabber works.
+- **Parallelism via `REST`**: FTP has no Range header; each connection
+  restarts the transfer at its own absolute offset and writes straight into
+  the sink at that offset.
+- `TYPE I` is forced — ASCII mode would corrupt binary payloads and silently
+  shift byte offsets, which would break segmented writes.
+- Retries with backoff, a 30s idle watchdog on the data connection, resume
+  from a validated segment table, and the same preallocation / `.part`
+  staging / no-overwrite behaviour as HTTP.
+
+```yaml
+# no extra config; ftp:// URLs work with the shared engine settings
 ```
 
 ### Tuning

@@ -520,6 +520,27 @@ func (t *SegmentTable) BumpRetry(id, max int) bool {
 	return false
 }
 
+// AllRetriesExhausted reports whether every unfinished segment has burned
+// through its retry budget. The scheduler uses this to stop instead of
+// requeueing forever: a segment that keeps failing will never complete, and a
+// hot requeue loop would hang the transfer.
+func (t *SegmentTable) AllRetriesExhausted(max int) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	any := false
+	for _, s := range t.segments {
+		if s.IsDone() {
+			continue
+		}
+		any = true
+		if s.Retries <= max {
+			return false
+		}
+	}
+	return any
+}
+
 // Requeue makes a segment claimable again after a recoverable failure.
 func (t *SegmentTable) Requeue(id int) {
 	t.mu.Lock()

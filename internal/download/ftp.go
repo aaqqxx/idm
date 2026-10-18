@@ -1,0 +1,286 @@
+package download
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// FTPClient is a minimal FTP control/data connection pair. It implements just
+// enough of RFC 959 to support segmented downloads: binary mode, passive data
+// connections, REST (restart) offsets, RETR, and SIZE.
+//
+// The engine drives one Client per parallel connection, mirroring how IDM
+// opens an independent control+data pair per worker.
+type FTPClient struct {
+	ctrl net.Conn
+	r    *bufio.Reader
+	host string // control host, for building passive data URLs
+}
+
+// ParseFTPURL validates an ftp:// URL and extracts its parts.
+func ParseFTPURL(raw string) (host, user, pass, path string, port int, err error) {
+	u, perr := url.Parse(raw)
+	if perr != nil {
+		return "", "", "", "", 0, fmt.Errorf("ftp: parse URL: %w", perr)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "ftp", "ftps":
+	default:
+		return "", "", "", "", 0, fmt.Errorf("ftp: unsupported scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return "", "", "", "", 0, errors.New("ftp: URL has no host")
+	}
+	port = 21
+	if h, p, serr := net.SplitHostPort(u.Host); serr == nil {
+		host = h
+		if pn, cerr := strconv.Atoi(p); cerr == nil {
+			port = pn
+		}
+	} else {
+		host = u.Host
+	}
+	user = "anonymous"
+	pass = "anonymous@"
+	if u.User != nil {
+		if un := u.User.Username(); un != "" {
+			user = un
+		}
+		if pw, ok := u.User.Password(); ok {
+			pass = pw
+		}
+	}
+	path = u.Path
+	if path == "" {
+		path = "/"
+	}
+	return host, user, pass, path, port, nil
+}
+
+// DialFTP opens a control connection, logs in, and selects binary mode.
+func DialFTP(ctx context.Context, addr, user, pass string, timeout time.Duration) (*FTPClient, error) {
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("ftp: dial %s: %w", addr, err)
+	}
+	c := &FTPClient{ctrl: conn, r: bufio.NewReader(conn), host: addr}
+
+	// Greeting.
+	if _, _, err := c.readReply(); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("ftp: read greeting: %w", err)
+	}
+	// Binary mode is essential: ASCII mode would corrupt binary payloads and
+	// silently shift byte offsets, breaking segmented writes.
+	if err := c.command("TYPE I"); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	// USER may reply 230 (already logged in) or 331 (password required).
+	code, msg, err := c.execf("USER %s", user)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("ftp: USER: %w", err)
+	}
+	if code == 331 || code == 332 {
+		if perr := c.commandf("PASS %s", pass); perr != nil {
+			conn.Close()
+			return nil, fmt.Errorf("ftp: PASS: %w (after %d %s)", perr, code, msg)
+		}
+	} else if code != 230 && code != 202 {
+		conn.Close()
+		return nil, fmt.Errorf("ftp: USER rejected: %d %s", code, msg)
+	}
+	return c, nil
+}
+
+// Close tears down the control connection.
+func (c *FTPClient) Close() error {
+	if c.ctrl == nil {
+		return nil
+	}
+	_ = c.send("QUIT")
+	err := c.ctrl.Close()
+	c.ctrl = nil
+	return err
+}
+
+// command runs a command and requires a 2xx/3xx success reply.
+func (c *FTPClient) command(line string) error {
+	_, _, err := c.exec(line)
+	return err
+}
+
+// commandf runs a formatted command and requires a 2xx/3xx success reply.
+func (c *FTPClient) commandf(format string, args ...any) error {
+	_, _, err := c.execf(format, args...)
+	return err
+}
+
+// send writes a command line.
+func (c *FTPClient) send(line string) error {
+	_, err := c.ctrl.Write([]byte(line + "\r\n"))
+	return err
+}
+
+// readReply reads a single-line or multi-line FTP reply.
+func (c *FTPClient) readReply() (int, string, error) {
+	line, err := c.r.ReadString('\n')
+	if err != nil {
+		return 0, "", fmt.Errorf("ftp: read reply: %w", err)
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if len(line) < 3 {
+		return 0, "", fmt.Errorf("ftp: short reply %q", line)
+	}
+	code, cerr := strconv.Atoi(line[:3])
+	if cerr != nil {
+		return 0, "", fmt.Errorf("ftp: malformed reply %q", line)
+	}
+	// Multi-line replies use "nnn-" on the first line and terminate with "nnn ".
+	if len(line) > 3 && line[3] == '-' {
+		var sb strings.Builder
+		sb.WriteString(line[4:])
+		for {
+			cont, rerr := c.r.ReadString('\n')
+			if rerr != nil {
+				return code, sb.String(), nil
+			}
+			cont = strings.TrimRight(cont, "\r\n")
+			if len(cont) >= 4 && cont[0:3] == line[:3] && cont[3] == ' ' {
+				sb.WriteString("\n")
+				sb.WriteString(cont[4:])
+				break
+			}
+			sb.WriteString("\n")
+			sb.WriteString(cont)
+		}
+		return code, sb.String(), nil
+	}
+	return code, line[3:], nil
+}
+
+// Size returns the byte length of a remote file via SIZE.
+func (c *FTPClient) Size(path string) (int64, error) {
+	code, msg, err := c.execf("SIZE %s", path)
+	if err != nil {
+		return 0, err
+	}
+	if code != 213 {
+		return 0, fmt.Errorf("ftp: SIZE %s returned %d %s", path, code, msg)
+	}
+	fields := strings.Fields(msg)
+	if len(fields) == 0 {
+		return 0, fmt.Errorf("ftp: SIZE %s returned no value", path)
+	}
+	n, perr := strconv.ParseInt(fields[len(fields)-1], 10, 64)
+	if perr != nil {
+		return 0, fmt.Errorf("ftp: SIZE parse: %w", perr)
+	}
+	return n, nil
+}
+
+// execf sends a command and reads its reply, returning the code and text.
+func (c *FTPClient) execf(format string, args ...any) (int, string, error) {
+	if err := c.send(fmt.Sprintf(format, args...)); err != nil {
+		return 0, "", fmt.Errorf("ftp: send: %w", err)
+	}
+	return c.readReply()
+}
+
+// exec is execf for a literal command line.
+func (c *FTPClient) exec(line string) (int, string, error) {
+	return c.execf("%s", line)
+}
+
+// OpenDataConn issues PASV and returns a connected data socket.
+func (c *FTPClient) OpenDataConn() (net.Conn, error) {
+	code, msg, err := c.exec("PASV")
+	if err != nil {
+		return nil, err
+	}
+	if code != 227 {
+		return nil, fmt.Errorf("ftp: PASV returned %d %s", code, msg)
+	}
+	hostPort, perr := parsePASV(msg)
+	if perr != nil {
+		return nil, perr
+	}
+	d := net.Dialer{Timeout: 15 * time.Second}
+	dc, derr := d.Dial("tcp", hostPort)
+	if derr != nil {
+		return nil, fmt.Errorf("ftp: dial data %s: %w", hostPort, derr)
+	}
+	return dc, nil
+}
+
+// parsePASV extracts host:port from a 227 reply like
+// "Entering Passive Mode (127,0,0,1,195,80)".
+func parsePASV(msg string) (string, error) {
+	open := strings.IndexByte(msg, '(')
+	closeIdx := strings.IndexByte(msg, ')')
+	if open < 0 || closeIdx < 0 || closeIdx < open {
+		return "", fmt.Errorf("ftp: cannot parse PASV reply %q", msg)
+	}
+	nums := strings.Split(msg[open+1:closeIdx], ",")
+	if len(nums) != 6 {
+		return "", fmt.Errorf("ftp: PASV expected 6 octets, got %d in %q", len(nums), msg)
+	}
+	var vals [6]int
+	for i, s := range nums {
+		v, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			return "", fmt.Errorf("ftp: PASV octet %q: %w", s, err)
+		}
+		vals[i] = v
+	}
+	host := fmt.Sprintf("%d.%d.%d.%d", vals[0], vals[1], vals[2], vals[3])
+	port := vals[4]<<8 | vals[5]
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+// Retrieve opens a data connection, optionally RESTarts at offset, and streams
+// the file. It returns the data connection to read from; the caller must close
+// it and call FinishRetrieve to consume the trailing 226 reply.
+func (c *FTPClient) Retrieve(path string, offset int64) (io.ReadCloser, error) {
+	if offset > 0 {
+		if err := c.commandf("REST %d", offset); err != nil {
+			return nil, fmt.Errorf("ftp: REST: %w", err)
+		}
+	}
+	data, err := c.OpenDataConn()
+	if err != nil {
+		return nil, err
+	}
+	code, msg, rerr := c.exec("RETR " + path)
+	if rerr != nil {
+		data.Close()
+		return nil, fmt.Errorf("ftp: RETR: %w", rerr)
+	}
+	if code != 150 && code != 125 {
+		data.Close()
+		return nil, fmt.Errorf("ftp: RETR %s returned %d %s", path, code, msg)
+	}
+	return data, nil
+}
+
+// FinishRetrieve consumes the 226 completion reply after the data is drained.
+func (c *FTPClient) FinishRetrieve() error {
+	code, msg, err := c.readReply()
+	if err != nil {
+		return err
+	}
+	if code != 226 && code != 250 {
+		return fmt.Errorf("ftp: transfer ended with %d %s", code, msg)
+	}
+	return nil
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/gammazero/workerpool"
 	"github.com/maxuanquang/idm/internal/configs"
@@ -349,15 +350,26 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 	// Create downloader
 	var downloader Downloader
 
-	switch downloadTask.DownloadType {
-	case uint16(idm.DownloadType_HTTP):
-		downloader, err = NewHTTPDownloader(downloadTask.DownloadURL, d.downloadConfig, d.fileClient, d.logger)
+	// Route by URL scheme for FTP rather than by the DownloadType enum: the
+	// enum is a wire-protocol contract shared with clients, so extending it
+	// would require regenerating descriptors, gateway code, and the OpenAPI
+	// document together. The scheme is unambiguous anyway.
+	isFTP := strings.HasPrefix(strings.ToLower(downloadTask.DownloadURL), "ftp://")
+
+	switch {
+	case downloadTask.DownloadType == uint16(idm.DownloadType_HTTP) || isFTP:
+		if isFTP {
+			downloader, err = NewFTPDownloader(downloadTask.DownloadURL, d.downloadConfig, d.fileClient, d.logger)
+		} else {
+			downloader, err = NewHTTPDownloader(downloadTask.DownloadURL, d.downloadConfig, d.fileClient, d.logger)
+		}
 		if err != nil {
-			logger.With(zap.Error(err)).Error("can not create http downloader")
+			logger.With(zap.Error(err)).Error("can not create downloader")
 			return err
 		}
 	default:
-		logger.With(zap.Error(err)).Error("download type not supported")
+		err = fmt.Errorf("unsupported download type %d for %q", downloadTask.DownloadType, downloadTask.DownloadURL)
+		logger.Error("download type not supported", zap.Error(err))
 		return err
 	}
 

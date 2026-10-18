@@ -178,6 +178,19 @@ func saveJSON[T any](path string, v *T) error {
 	return writeFileAtomic(path, raw)
 }
 
+// dirOf returns the directory portion of a path (used to anchor checkpoint and
+// staging locations).
+func dirOf(p string) string {
+	i := strings.LastIndexAny(p, `/\`)
+	if i < 0 {
+		return "."
+	}
+	if i == 0 {
+		return string(filepath.Separator)
+	}
+	return p[:i]
+}
+
 // writeFileAtomic writes data to path via a temp sibling and rename, so a
 // crash never leaves a half-written file behind.
 func writeFileAtomic(path string, data []byte) error {
