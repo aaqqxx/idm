@@ -75,6 +75,11 @@ class YtDlpDownloader:
         self._speed = 0.0
         self._last_emit = 0.0
         self._filenames: set[str] = set()
+        # A merged download fetches the video track and the audio track as two
+        # separate streams. Bytes from finished tracks are banked here so the
+        # bar keeps climbing instead of restarting at the second track.
+        self._base_completed = 0
+        self._finished_files: set[str] = set()
 
     # -- progress -------------------------------------------------------------
 
@@ -89,27 +94,69 @@ class YtDlpDownloader:
             )
         )
 
+    def _combined_total(self, info: dict) -> int:
+        """Sum the sizes of every track that will be downloaded.
+
+        For a video+audio merge yt-dlp lists both streams; adding their sizes
+        gives one stable total so the reported size does not jump from the
+        video track's size down to the audio track's when the second begins.
+        """
+        total = 0
+        for fmt in self._requested_formats(info):
+            size = fmt.get("filesize") or fmt.get("filesize_approx")
+            if size:
+                total += int(size)
+        return total
+
+    def _requested_formats(self, info: dict) -> list:
+        # yt-dlp exposes the streams under either key depending on the call.
+        for key in ("requested_downloads", "requested_formats"):
+            formats = info.get(key) or []
+            if formats:
+                return formats
+        return []
+
     def _hook(self, status: dict) -> None:
         # yt-dlp calls this from its worker thread; raising Cancelled unwinds
         # the download the same way it does for the native engines.
         if self.should_cancel():
             raise Cancelled()
-        if status.get("status") == "downloading":
-            self._completed = int(status.get("downloaded_bytes") or 0)
-            total = status.get("total_bytes") or status.get("total_bytes_estimate")
-            if total:
-                self._total = int(total)
+        state = status.get("status")
+        if state == "downloading":
+            info = status.get("info_dict") or {}
+            combined = self._combined_total(info)
+            if combined:
+                self._total = combined
+            downloaded = int(status.get("downloaded_bytes") or 0)
+            self._completed = self._base_completed + downloaded
             self._speed = float(status.get("speed") or 0.0)
             now = time.monotonic()
             if now - self._last_emit >= 0.4:
                 self._last_emit = now
                 self._emit("下载中")
-        elif status.get("status") == "finished":
+        elif state == "finished":
             name = status.get("filename")
-            if name:
-                self._filenames.add(name)
-            self._completed = self._total or self._completed
-            self._emit("合并中")
+            # Bank this track's bytes once, so the next track continues from
+            # here rather than resetting the bar to zero.
+            if not name or name not in self._finished_files:
+                if name:
+                    self._finished_files.add(name)
+                self._base_completed += int(
+                    status.get("downloaded_bytes")
+                    or status.get("total_bytes")
+                    or 0
+                )
+                if name:
+                    self._filenames.add(name)
+            self._completed = self._base_completed
+            # Only call it a merge once every track has landed; a single
+            # finished track whose sibling is still downloading is not a merge.
+            info = status.get("info_dict") or {}
+            expected = len(self._requested_formats(info))
+            if expected and len(self._finished_files) >= expected:
+                self._emit("合并音视频中")
+            else:
+                self._emit("下载中")
 
     def _post_hook(self, status: dict) -> None:
         # Post-processing (merge/remux) finished; report the final file name.
@@ -126,6 +173,12 @@ class YtDlpDownloader:
                 "下载视频页需要 yt-dlp：请运行 pip install yt-dlp "
                 "（并用 pip install -U yt-dlp 保持更新）"
             )
+
+        # Fresh accumulators so a reused engine reports a clean run.
+        self._base_completed = 0
+        self._finished_files = set()
+        self._completed = 0
+        self._total = 0
 
         import yt_dlp
 

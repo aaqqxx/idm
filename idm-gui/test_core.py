@@ -1254,6 +1254,54 @@ def test_cookie_browser_option() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+def test_merged_track_progress() -> None:
+    print("\n[22] video+audio merge keeps one climbing progress bar")
+    from core.downloader import DownloadOptions
+    from core.ytdlp_engine import YtDlpDownloader
+
+    events = []
+    eng = YtDlpDownloader(
+        "https://www.youtube.com/watch?v=x",
+        os.path.join(tempfile.mkdtemp(), "v.mp4"),
+        DownloadOptions(),
+        on_progress=lambda p: events.append((p.completed, p.total, p.phase)),
+    )
+    VIDEO = 60 * 1024 * 1024
+    AUDIO = 13 * 1024 * 1024
+    info = {"requested_downloads": [{"filesize": VIDEO}, {"filesize": AUDIO}]}
+
+    # Video track streams, then finishes; audio track streams, then finishes.
+    eng._hook({"status": "downloading", "downloaded_bytes": 10 * 1024 * 1024,
+               "info_dict": info, "speed": 2e6, "filename": "v.137.mp4"})
+    eng._hook({"status": "finished", "downloaded_bytes": VIDEO,
+               "info_dict": info, "filename": "v.137.mp4"})
+    eng._hook({"status": "downloading", "downloaded_bytes": 1 * 1024 * 1024,
+               "info_dict": info, "speed": 1e6, "filename": "v.140.m4a"})
+    eng._hook({"status": "finished", "downloaded_bytes": AUDIO,
+               "info_dict": info, "filename": "v.140.m4a"})
+
+    with_total = [(c, t) for c, t, _ in events if t]
+    percents = [c / t * 100 for c, t in with_total]
+    check("total is the combined size",
+          all(abs(t - (VIDEO + AUDIO)) < 1 for _, t in with_total),
+          f"totals={[(round(t/1e6,1)) for _,t in with_total]}")
+    check("progress never resets to zero",
+          all(percents[i] <= percents[i+1] + 0.01 for i in range(len(percents)-1)),
+          f"percents={[round(x,1) for x in percents]}")
+    check("second track continues past the first",
+          max(percents) > 99 and percents[-1] > 99,
+          f"percents={[round(x,1) for x in percents]}")
+    check("size never shrinks mid-run",
+          all(with_total[i][1] == with_total[0][1]
+              for i in range(len(with_total))),
+          f"totals={[(round(t/1e6,1)) for _,t in with_total]}")
+    phases = [ph for _, _, ph in events]
+    check("merge phase only after both tracks",
+          phases[0] == "\u4e0b\u8f7d\u4e2d" and phases[-1] == "\u5408\u5e76\u97f3\u89c6\u9891\u4e2d",
+          f"phases={phases}")
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -1277,6 +1325,7 @@ def main() -> int:
     test_video_page_routing()
     test_proxy_support()
     test_cookie_browser_option()
+    test_merged_track_progress()
     test_http_high_concurrency()
     test_manager_persistence()
 
