@@ -19,6 +19,7 @@ idm-gui/
     dash_parser.py    # MPD parsing
     settings.py       # user settings persistence
     sniff.py          # web-page stream-URL sniffing (m3u8/mpd in HTML)
+    ytdlp_engine.py   # YouTube & video pages via yt-dlp (+ ffmpeg merge)
   ui/
     dialogs.py        # task, stream, options, speed-limit and about dialogs
   idm_gui.py          # main window: menu, toolbar, category tree, task table
@@ -81,6 +82,8 @@ cancellation, and resume (including rejecting a file whose MDTM changed).
 - Segmented HTTP/HTTPS and FTP downloads with resume across restarts.
 - HLS (`.m3u8`) and DASH (`.mpd`) stream downloading with rendition selection.
 - Web-page stream sniffing: paste a page URL, pick a detected address.
+- Video pages (YouTube, Vimeo, Bilibili, etc.) via yt-dlp, with ffmpeg
+  merging separate video+audio tracks into one playable file.
 - Settings memory: engine tuning, concurrency, default folder, last filter
   and window layout are saved and restored on every launch.
 - Task import/export (`??` menu): move unfinished tasks to another machine.
@@ -114,6 +117,23 @@ player builds the stream address in JavaScript at play time (most login-walled
 or heavily scripted sites) will come back empty. For those you need the direct
 address -- open the browser's developer tools, network tab, play the video,
 and copy the `.m3u8` request.
+
+### Video pages (YouTube etc.)
+
+Paste a video page URL straight into `?? -> ??????` -- no sniffing
+needed. The app detects supported sites (YouTube, Vimeo, Bilibili, Youku,
+iQiyi, X/Twitter, Facebook, Instagram, TikTok, Twitch, SoundCloud and more)
+and routes them to yt-dlp, which resolves the real media.
+
+Requirements, both optional but needed for video pages:
+
+- `pip install yt-dlp` (and `pip install -U yt-dlp` to keep it current -- sites
+  change often and yt-dlp ships fixes weekly).
+- `ffmpeg` on PATH for full quality. YouTube serves high-resolution video and
+  audio as separate tracks; without ffmpeg the app can only grab a lower-res
+  pre-muxed file. Get ffmpeg from https://ffmpeg.org/download.html.
+
+The saved file is named from the real video title and merged to `.mp4`.
 
 ## Notes
 

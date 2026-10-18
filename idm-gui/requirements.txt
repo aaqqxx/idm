@@ -5,3 +5,10 @@
 #   pip install PyQt6
 PyQt5>=5.15
 cryptography>=42.0
+
+# Optional: download video pages (YouTube and ~1800 sites). Without it those
+# tasks fail with a clear message; everything else works.
+#   pip install yt-dlp
+# yt-dlp merges separate video+audio tracks with ffmpeg, so install ffmpeg too
+# for full-quality video: https://ffmpeg.org/download.html
+yt-dlp

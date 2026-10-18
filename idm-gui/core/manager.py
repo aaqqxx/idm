@@ -25,6 +25,7 @@ from .downloader import (
 from .ftp_engine import FTPDownloader
 from .http_engine import HttpDownloader, guess_file_name
 from .stream_engine import StreamDownloader
+from .ytdlp_engine import YtDlpDownloader
 
 
 class TaskManager:
@@ -78,6 +79,10 @@ class TaskManager:
 
     def _save(self) -> None:
         payload = {"tasks": [t.to_dict() for t in self._tasks]}
+        # The data directory can vanish under a running app -- the user may
+        # clear it, or a cleaner may reap it. Recreate it so a save never
+        # crashes a download just because the folder was removed.
+        os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
         tmp = self._path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
@@ -326,10 +331,21 @@ class TaskManager:
                 task.last_contact = time.strftime("%H:%M:%S")
             self._notify()
 
-        engine = self._engine_for(task, dest, opts, should_cancel, on_progress)
+        def on_filename(name: str) -> None:
+            # Video pages are named from the real title by yt-dlp; reflect it
+            # so the task row shows the actual file rather than a URL guess.
+            if name and name != task.file_name:
+                with self._lock:
+                    task.file_name = name
+                    task.category = guess_category(name)
+                self._notify()
+
+        engine = self._engine_for(
+            task, dest, opts, should_cancel, on_progress, on_filename
+        )
         engine.run()
 
-    def _engine_for(self, task, dest, opts, should_cancel, on_progress):
+    def _engine_for(self, task, dest, opts, should_cancel, on_progress, on_filename=None):
         scheme = urllib.parse.urlparse(task.url).scheme.lower()
         if scheme == "ftp":
             return FTPDownloader(
@@ -337,6 +353,16 @@ class TaskManager:
             )
         if scheme == "ftps":
             raise DownloadError("暂不支持加密的 FTPS 连接，请改用 ftp:// 明文地址")
+
+        # A video page (YouTube and similar) needs yt-dlp: the media is behind
+        # a page and split into tracks. Checked before the raw-stream cases so
+        # a supported site is routed even when its URL has no stream suffix.
+        if self._looks_like_video_page(task.url):
+            return YtDlpDownloader(
+                task.url, dest, opts,
+                should_cancel=should_cancel, on_progress=on_progress,
+                on_filename=on_filename,
+            )
 
         # Stream detection is by content, so a signed URL without an extension
         # still routes correctly.
@@ -348,6 +374,26 @@ class TaskManager:
             task.url, dest, opts, should_cancel=should_cancel, on_progress=on_progress
         )
 
+    #: Hosts whose media sits behind a page and is best handled by yt-dlp. Not
+    #: exhaustive -- yt-dlp supports ~1800 sites -- but these cover the common
+    #: cases where a naive HTTP GET of the page URL would just fetch HTML.
+    _VIDEO_PAGE_HOSTS = (
+        "youtube.com", "youtu.be", "m.youtube.com", "music.youtube.com",
+        "vimeo.com", "dailymotion.com", "dai.ly", "bilibili.com", "b23.tv",
+        "youku.com", "iqiyi.com", "twitter.com", "x.com", "facebook.com",
+        "instagram.com", "tiktok.com", "nicovideo.jp", "twitch.tv",
+        "soundcloud.com", "bandcamp.com",
+    )
+
+    def _looks_like_video_page(self, url: str) -> bool:
+        try:
+            host = (urllib.parse.urlparse(url).hostname or "").lower()
+        except ValueError:
+            return False
+        if not host:
+            return False
+        return any(host == h or host.endswith("." + h) for h in self._VIDEO_PAGE_HOSTS)
+
     def _looks_like_stream_url(self, url: str) -> bool:
         path = urllib.parse.urlparse(url).path.lower()
         return path.endswith((".m3u8", ".m3u", ".mpd"))
@@ -356,6 +402,8 @@ class TaskManager:
         scheme = urllib.parse.urlparse(url).scheme.lower()
         if scheme in ("ftp", "ftps"):
             return "ftp"
+        if self._looks_like_video_page(url):
+            return "video"
         if self._looks_like_stream_url(url):
             return "stream"
         return "http"

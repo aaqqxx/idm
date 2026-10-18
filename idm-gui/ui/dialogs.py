@@ -39,7 +39,9 @@ class NewTaskDialog(QDialog):
         self.setMinimumWidth(480)
 
         self.url_edit = QLineEdit(url)
-        self.url_edit.setPlaceholderText("输入下载地址 (http / https / ftp / m3u8 / mpd)")
+        self.url_edit.setPlaceholderText(
+            "输入下载地址 (http / https / ftp / m3u8 / mpd / YouTube 等视频页)"
+        )
         self.dir_edit = QLineEdit(_default_save_dir())
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("自动从地址识别，可修改")
@@ -114,7 +116,10 @@ class StreamTaskDialog(QDialog):
         hint = QLabel(
             "\u627e\u5230\u7684\u53ef\u64ad\u653e\u5730\u5740\u4f1a\u5217\u5728\u8fd9\u91cc\uff0c"
             "\u53cc\u51fb\u5373\u53ef\u4e0b\u8f7d\u3002\u82e5\u627e\u4e0d\u5230\uff0c"
-            "\u53ef\u5728\u4e0b\u65b9\u76f4\u63a5\u586b\u5199 m3u8 / mpd \u5730\u5740\u3002"
+            "\u53ef\u5728\u4e0b\u65b9\u76f4\u63a5\u586b\u5199 m3u8 / mpd \u5730\u5740\u3002\n"
+            "YouTube \u7b49\u89c6\u9891\u9875\u65e0\u9700\u5728\u6b64\u55c5\u63a2\uff0c"
+            "\u76f4\u63a5\u5728\u201c\u65b0\u5efa\u4e0b\u8f7d\u4efb\u52a1\u201d"
+            "\u7c98\u8d34\u9875\u9762\u7f51\u5740\u5373\u53ef\u3002"
         )
         hint.setWordWrap(True)
 
@@ -305,6 +310,7 @@ class AboutDialog(QDialog):
             "风格参考 Internet Download Manager 的桌面下载管理器。<br><br>"
             "HTTP/HTTPS 走 Range 分段，FTP 走 REST 分段，"
             "HLS/DASH 按清单逐段拉取后合并。<br>"
+            "YouTube 等视频页通过 yt-dlp 解析，并用 ffmpeg 合并音视频。<br>"
             "任务列表保存在 <code>~/.idm-gui/tasks.json</code>。"
         )
         body.setWordWrap(True)

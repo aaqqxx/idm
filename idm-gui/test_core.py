@@ -1109,6 +1109,54 @@ def test_task_export_import() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+def test_video_page_routing() -> None:
+    print("\n[19] video-page routing and yt-dlp engine")
+    from core.manager import TaskManager
+    from core.ytdlp_engine import yt_dlp_available, YtDlpDownloader, _format_selector
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        m = TaskManager(os.path.join(workdir, "t"))
+        vp = m._looks_like_video_page
+        check("youtube routed to video", vp("https://www.youtube.com/watch?v=x"))
+        check("youtu.be routed to video", vp("https://youtu.be/x"))
+        check("vimeo routed to video", vp("https://vimeo.com/1"))
+        check("subdomain matched", vp("https://music.youtube.com/watch?v=x"))
+        check("plain file not a page", not vp("https://x.test/a.zip"))
+        check("m3u8 not a page", not vp("https://x.test/v.m3u8"))
+        check("host trick rejected",
+              not vp("https://notyoutube.com.evil.test/watch"),
+              "suffix match leaked")
+        check("protocol=video",
+              m._protocol_of("https://www.youtube.com/watch?v=x") == "video")
+
+        # Format selector must request merged best-video+audio and respect a
+        # height cap.
+        sel = _format_selector(720)
+        check("selector merges tracks", "+" in sel, sel)
+        check("selector caps height", "height<=720" in sel, sel)
+        check("no-height selector", "height<=" not in _format_selector(0))
+
+        # Filename reporting: the produced file's name is handed back.
+        names = []
+        eng = YtDlpDownloader(
+            "https://www.youtube.com/watch?v=x",
+            os.path.join(workdir, "out.mp4"),
+            DownloadOptions(),
+            on_filename=lambda n: names.append(n),
+        )
+        fake = os.path.join(workdir, "clip title.mp4")
+        open(fake, "wb").write(b"x")
+        eng._report_final_name(type("Y", (), {})(), {"requested_downloads": [{"filepath": fake}]})
+        check("final name reported", names == ["clip title.mp4"], f"got {names}")
+
+        print(f"  (yt-dlp {'present' if yt_dlp_available() else 'absent'} on this machine)")
+        m.shutdown()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -1129,6 +1177,7 @@ def main() -> int:
     test_sniff_page()
     test_settings_roundtrip()
     test_task_export_import()
+    test_video_page_routing()
     test_http_high_concurrency()
     test_manager_persistence()
 
