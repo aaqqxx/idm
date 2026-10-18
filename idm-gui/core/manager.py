@@ -158,6 +158,81 @@ class TaskManager:
             if task.state in {TaskState.PAUSED, TaskState.FAILED, TaskState.PENDING}:
                 self.resume(task.task_id)
 
+    # -- import / export ------------------------------------------------------
+
+    #: Exported tasks always carry this marker so a foreign JSON file is not
+    #: mistaken for a task list on import.
+    EXPORT_MAGIC = "idm-gui/tasks"
+
+    def export_tasks(self, include_done: bool = True) -> dict:
+        """Serialise the task list into a portable, human-readable document.
+
+        Resume progress is intentionally *not* exported: the staged ``.part``
+        file and checkpoint live next to the destination and do not travel with
+        this file. Imported unfinished tasks restart from scratch on their
+        machine, while the URL and options come across intact.
+        """
+        tasks = []
+        for task in self.tasks():
+            if not include_done and task.state == TaskState.COMPLETED:
+                continue
+            data = task.to_dict()
+            # Keep it portable and unambiguous.
+            data["state"] = task.state.value
+            data.pop("completed", None)
+            tasks.append(data)
+        return {
+            "magic": self.EXPORT_MAGIC,
+            "version": 1,
+            "tasks": tasks,
+        }
+
+    def import_tasks(self, document: dict, save_dir: Optional[str] = None) -> list[Task]:
+        """Merge tasks from an exported document; returns the new tasks.
+
+        Imported tasks are added as paused so a large batch does not start
+        downloading the moment it is imported. Duplicate URLs are skipped.
+        ``save_dir`` overrides every imported destination, which is what you
+        want when moving a list to a different machine or folder layout.
+        """
+        if not isinstance(document, dict) or document.get("magic") != self.EXPORT_MAGIC:
+            raise ValueError("文件不是 IDM-GUI 导出的任务列表")
+        entries = document.get("tasks")
+        if not isinstance(entries, list):
+            raise ValueError("任务列表格式损坏")
+
+        existing = {task.url for task in self.tasks()}
+        created: list[Task] = []
+        with self._lock:
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                url = (entry.get("url") or "").strip()
+                if not url or url in existing:
+                    continue
+                data = dict(entry)
+                # Imported work has no staged file here, so start paused and
+                # never claim partial progress we do not have.
+                data["state"] = TaskState.PAUSED.value
+                data["completed"] = 0
+                data["total"] = 0
+                data["task_id"] = self._next_id
+                if save_dir:
+                    data["save_dir"] = save_dir
+                try:
+                    task = Task.from_dict(data)
+                except Exception:
+                    continue
+                task.category = guess_category(task.file_name)
+                task.protocol = self._protocol_of(task.url)
+                self._next_id += 1
+                self._tasks.append(task)
+                existing.add(url)
+                created.append(task)
+            self._save()
+        self._notify()
+        return created
+
     def set_speed_limit(self, task_id: int, bytes_per_second: int) -> None:
         with self._lock:
             task = self._find(task_id)

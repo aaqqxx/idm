@@ -14,6 +14,8 @@ from qt import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -69,6 +71,137 @@ class NewTaskDialog(QDialog):
     def result(self) -> tuple[str, str, str]:
         return (
             self.url_edit.text().strip(),
+            self.dir_edit.text().strip() or _default_save_dir(),
+            self.name_edit.text().strip(),
+        )
+
+
+class StreamTaskDialog(QDialog):
+    """Sniff a web page for playable stream URLs, then start one.
+
+    Many video pages embed the HLS/DASH address in the HTML itself (video or
+    source tags, player configs). The dialog fetches the page, lists every
+    candidate it finds, and turns the chosen one into a normal download task.
+    Pages that build their stream address only in JavaScript at play time
+    cannot be seen this way; when nothing is found the dialog says exactly
+    that and points at a direct m3u8/mpd address instead.
+    """
+
+    def __init__(self, parent=None, save_dir: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("\u65b0\u5efa\u6d41\u5a92\u4f53\u4e0b\u8f7d")
+        self.setMinimumWidth(560)
+
+        from core.sniff import fetch_page, find_stream_urls
+
+        self._fetch_page = fetch_page
+        self._find = find_stream_urls
+
+        self.page_edit = QLineEdit()
+        self.page_edit.setPlaceholderText(
+            "\u7f51\u9875\u5730\u5740\uff0c\u4f8b\u5982 https://example.com/watch/1"
+        )
+        sniff = QPushButton("\u8bc6\u522b\u6d41\u5730\u5740")
+        sniff.clicked.connect(self._sniff)
+
+        top = QHBoxLayout()
+        top.addWidget(self.page_edit, 1)
+        top.addWidget(sniff)
+
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda *_: self.accept())
+
+        hint = QLabel(
+            "\u627e\u5230\u7684\u53ef\u64ad\u653e\u5730\u5740\u4f1a\u5217\u5728\u8fd9\u91cc\uff0c"
+            "\u53cc\u51fb\u5373\u53ef\u4e0b\u8f7d\u3002\u82e5\u627e\u4e0d\u5230\uff0c"
+            "\u53ef\u5728\u4e0b\u65b9\u76f4\u63a5\u586b\u5199 m3u8 / mpd \u5730\u5740\u3002"
+        )
+        hint.setWordWrap(True)
+
+        self.url_edit = QLineEdit()
+        self.url_edit.setPlaceholderText(
+            "\u76f4\u63a5\u8f93\u5165 m3u8 / mpd \u5730\u5740\uff08\u53ef\u7a7a\uff09"
+        )
+        self.dir_edit = QLineEdit(save_dir or _default_save_dir())
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("\u81ea\u52a8\u8bc6\u522b\uff0c\u53ef\u4fee\u6539")
+
+        browse = QPushButton("\u6d4f\u89c8\u2026")
+        browse.clicked.connect(self._browse)
+        dir_row = QHBoxLayout()
+        dir_row.addWidget(self.dir_edit)
+        dir_row.addWidget(browse)
+
+        form = QFormLayout()
+        form.addRow("\u4fdd\u5b58\u5230(&S):", dir_row)
+        form.addRow("\u6587\u4ef6\u540d(&F):", self.name_edit)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(top)
+        layout.addWidget(self.list)
+        layout.addWidget(hint)
+        layout.addWidget(self.url_edit)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _sniff(self) -> None:
+        page = self.page_edit.text().strip()
+        if not page:
+            return
+        self.list.clear()
+        self.list.addItem("\u6b63\u5728\u8bc6\u522b\u2026")
+        try:
+            from core.downloader import DownloadOptions
+            html = self._fetch_page(page, 15.0, DownloadOptions().user_agent)
+        except ValueError as exc:
+            self.list.clear()
+            self.list.addItem(str(exc))
+            return
+        found = self._find(html, page)
+        self.list.clear()
+        if not found:
+            self.list.addItem(
+                "\u6ca1\u6709\u627e\u5230\u53ef\u64ad\u653e\u5730\u5740\u3002"
+                "\u8fd9\u4e2a\u9875\u9762\u53ef\u80fd\u5728\u64ad\u653e\u65f6"
+                "\u624d\u7528\u811a\u672c\u751f\u6210\u5730\u5740\uff0c"
+                "\u8bf7\u76f4\u63a5\u586b\u5199 m3u8 / mpd \u5730\u5740\u3002"
+            )
+            return
+        for url in found:
+            self.list.addItem(url)
+        # Pre-select the first candidate for one-click download.
+        self.list.setCurrentRow(0)
+        item = self.list.currentItem()
+        if item is not None:
+            self.url_edit.setText(item.text())
+        self.list.itemClicked.connect(self._fill_from_list)
+
+    def _fill_from_list(self, item) -> None:
+        self.url_edit.setText(item.text())
+
+    def _browse(self) -> None:
+        directory = QFileDialog.getExistingDirectory(
+            self, "\u9009\u62e9\u4fdd\u5b58\u76ee\u5f55", self.dir_edit.text()
+        )
+        if directory:
+            self.dir_edit.setText(directory)
+
+    def result(self) -> tuple:
+        chosen = ""
+        item = self.list.currentItem()
+        typed = self.url_edit.text().strip()
+        if typed:
+            chosen = typed
+        elif item is not None and "://" in item.text():
+            chosen = item.text().strip()
+        return (
+            chosen,
             self.dir_edit.text().strip() or _default_save_dir(),
             self.name_edit.text().strip(),
         )

@@ -970,6 +970,145 @@ def test_http_resume_coalesces_fragments() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+def test_sniff_page() -> None:
+    print("\n[16] page stream-URL sniffing")
+    from core.sniff import find_stream_urls, looks_like_stream_url
+
+    html = """
+    <html><head><title>t</title></head><body>
+    <video src="https://cdn.test/v/movie.m3u8?token=abc"></video>
+    <source src="/live/index.m3u8" type="application/x-mpegURL">
+    <script>var cfg = {"dash":"https:\\/\\/cdn.test\\/d\\/show.mpd",
+      "poster":"https://cdn.test/img/poster.jpg"};</script>
+    <a href="https://cdn.test/other.M3U8.">dup with junk</a>
+    <a href="https://cdn.test/v/movie.m3u8?token=abc\">dup</a>
+    </body></html>
+    """
+    got = find_stream_urls(html, "https://site.test/watch/42")
+    check("absolute m3u8 found",
+          "https://cdn.test/v/movie.m3u8?token=abc" in got, f"got={got}")
+    check("relative resolved",
+          "https://site.test/live/index.m3u8" in got, f"got={got}")
+    check("escaped-json mpd found",
+          "https://cdn.test/d/show.mpd" in got, f"got={got}")
+    check("non-stream ignored", not any("poster" in u for u in got), f"got={got}")
+    check("duplicates dropped",
+          got.count("https://cdn.test/v/movie.m3u8?token=abc") == 1,
+          f"got={got}")
+    check("suffix case-insensitive", looks_like_stream_url("https://x/OTHER.M3U8"),
+          "case check failed")
+    check("rejects binary", not looks_like_stream_url("https://x/a.exe"),
+          "exe accepted")
+    check("empty page", find_stream_urls("<html></html>", "https://x/") == [])
+
+
+
+def test_settings_roundtrip() -> None:
+    print("\n[17] settings persist and restore")
+    from core.settings import Settings, settings_path
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        path = settings_path(workdir)
+        s = Settings()
+        s.concurrency = 7
+        s.options.max_connections = 16
+        s.last_filter = "\u89c6\u9891"
+        s.user_agent = "UA/9"
+        s.default_save_dir = os.path.join(workdir, "dl")
+        s.window_geometry = b"\x01\x02\x03fake-geometry"
+        s.save(path)
+        check("settings file written", os.path.exists(path))
+
+        loaded = Settings.load(path)
+        check("concurrency restored", loaded.concurrency == 7,
+              f"got {loaded.concurrency}")
+        check("options restored", loaded.options.max_connections == 16,
+              f"got {loaded.options.max_connections}")
+        check("filter restored", loaded.last_filter == "\u89c6\u9891",
+              f"got {loaded.last_filter!r}")
+        check("geometry restored", loaded.window_geometry == b"\x01\x02\x03fake-geometry",
+              f"got {loaded.window_geometry!r}")
+        check("default dir restored",
+              loaded.default_save_dir == os.path.join(workdir, "dl"))
+
+        # A corrupt file must fall back to defaults, not crash.
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{not json at all")
+        fallback = Settings.load(path)
+        check("corrupt settings fall back", fallback.concurrency == 4,
+              f"got {fallback.concurrency}")
+
+        # Unknown keys from a newer build must be ignored.
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "future_key": 5,
+                       "options": {"max_connections": 12, "unknown": 1}},
+                      fh)
+        fwd = Settings.load(path)
+        check("unknown fields ignored", fwd.options.max_connections == 12,
+              f"got {fwd.options.max_connections}")
+
+        # Missing file.
+        check("missing file -> defaults",
+              Settings.load(os.path.join(workdir, "nope.json")).concurrency == 4)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_task_export_import() -> None:
+    print("\n[18] task export / import migrates unfinished work")
+    from core.manager import TaskManager
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        src = TaskManager(os.path.join(workdir, "a"))
+        src.add("https://x.test/one.zip", workdir)
+        src.add("https://x.test/two.mp4", workdir)
+        src.pause_all()
+        doc = src.export_tasks()
+        check("export has marker", doc.get("magic") == "idm-gui/tasks")
+        check("exported two tasks", len(doc["tasks"]) == 2,
+              f"got {len(doc['tasks'])}")
+        check("export drops partial progress",
+              all("completed" not in t for t in doc["tasks"]),
+              "completed leaked into export")
+
+        path = os.path.join(workdir, "export.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+
+        dst = TaskManager(os.path.join(workdir, "b"))
+        with open(path, "r", encoding="utf-8") as fh:
+            created = dst.import_tasks(json.load(fh), save_dir=workdir)
+        check("imported two tasks", len(created) == 2, f"got {len(created)}")
+        check("imported are paused",
+              all(t.state.value == "paused" for t in created),
+              f"states={[t.state.value for t in created]}")
+        check("import resets progress",
+              all(t.completed == 0 for t in created))
+        check("imported keeps urls",
+              {t.url for t in created} ==
+              {"https://x.test/one.zip", "https://x.test/two.mp4"})
+
+        # Re-importing the same file must not duplicate.
+        again = dst.import_tasks(doc)
+        check("duplicate urls skipped", len(again) == 0, f"got {len(again)}")
+        check("task count unchanged", len(dst.tasks()) == 2,
+              f"got {len(dst.tasks())}")
+
+        # A foreign JSON must be rejected rather than half-imported.
+        try:
+            dst.import_tasks({"tasks": [{"url": "https://y/z"}]})
+            check("rejects foreign file", False, "no error raised")
+        except ValueError:
+            check("rejects foreign file", True)
+
+        src.shutdown(); dst.shutdown()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -987,6 +1126,9 @@ def main() -> int:
     test_dash_resume_after_cancel()
     test_http_plan_is_not_shredded()
     test_http_resume_coalesces_fragments()
+    test_sniff_page()
+    test_settings_roundtrip()
+    test_task_export_import()
     test_http_high_concurrency()
     test_manager_persistence()
 

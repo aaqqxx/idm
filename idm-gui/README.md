@@ -1,6 +1,8 @@
 # IDM-GUI
 
-PyQt6 desktop download manager styled after Internet Download Manager 6.43.
+PyQt desktop download manager styled after Internet Download Manager 6.43.
+
+Runs on PyQt5 or PyQt6; the `qt.py` shim picks whichever is installed.
 
 ## Layout
 
@@ -15,8 +17,10 @@ idm-gui/
     stream_models.py  # segment/variant types, IV and ISO-duration helpers
     hls_parser.py     # m3u8 playlist parsing
     dash_parser.py    # MPD parsing
+    settings.py       # user settings persistence
+    sniff.py          # web-page stream-URL sniffing (m3u8/mpd in HTML)
   ui/
-    dialogs.py        # new-task, options, speed-limit and about dialogs
+    dialogs.py        # task, stream, options, speed-limit and about dialogs
   idm_gui.py          # main window: menu, toolbar, category tree, task table
   requirements.txt
 ```
@@ -37,6 +41,9 @@ API-set DLLs (`api-ms-win-core-winrt-*`) that some systems lack, failing with
 **Microsoft Visual C++ Redistributable 2015-2022 (x64)**, or simply use PyQt5.
 
 ## Run
+
+Double-click `run.bat`: it finds a working Python, installs
+missing dependencies once, and starts the app. Or run manually:
 
 ```bash
 python idm_gui.py
@@ -73,7 +80,40 @@ cancellation, and resume (including rejecting a file whose MDTM changed).
 - New-task, pause, resume, remove, remove-all, and global speed-limit controls.
 - Segmented HTTP/HTTPS and FTP downloads with resume across restarts.
 - HLS (`.m3u8`) and DASH (`.mpd`) stream downloading with rendition selection.
+- Web-page stream sniffing: paste a page URL, pick a detected address.
+- Settings memory: engine tuning, concurrency, default folder, last filter
+  and window layout are saved and restored on every launch.
+- Task import/export (`??` menu): move unfinished tasks to another machine.
 - Per-task and global progress reporting at 800 ms refresh intervals.
+
+## Give it to someone else
+
+Easiest: run `python build_dist.py` here. It packs everything into
+`dist/IDM-GUI/` -- Python, Qt, engines, dialogs. Zip that folder and hand it
+over; the recipient extracts it anywhere and double-clicks `IDM-GUI.exe`.
+No Python install needed on their side.
+
+Lighter: zip this `idm-gui/` folder. They need Python 3.10+ plus
+`pip install -r requirements.txt`, then double-click `run.bat` (it finds
+Python and fills in missing packages automatically).
+
+## Downloading streams
+
+Two ways in:
+
+1. **Direct address**: `?? -> ??????`, paste an `.m3u8` / `.m3u` /
+   `.mpd` URL. The stream engine plans its segments and downloads them in
+   parallel, preferring the rendition set in `?? -> ???`.
+2. **From a web page**: `?? -> ???????`, paste the page URL and click
+   `?????`. The app fetches the page source and lists every HLS/DASH
+   address it finds (video/source tags, player configs). Double-click one to
+   download it.
+
+Honest limit: only URLs visible in the page source can be found. Pages whose
+player builds the stream address in JavaScript at play time (most login-walled
+or heavily scripted sites) will come back empty. For those you need the direct
+address -- open the browser's developer tools, network tab, play the video,
+and copy the `.m3u8` request.
 
 ## Notes
 

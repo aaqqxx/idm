@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
+import json
 
 # Allow running as `python idm_gui.py` from anywhere by putting this file's
 # directory on the import path, so `core` and `ui` resolve as packages.
@@ -23,6 +24,7 @@ from qt import (
     QAction,
     QApplication,
     QColor,
+    QFileDialog,
     QHeaderView,
     QIcon,
     QMainWindow,
@@ -51,7 +53,14 @@ from core.downloader import (
     human_size,
 )
 from core.manager import TaskManager
-from ui.dialogs import AboutDialog, NewTaskDialog, OptionsDialog, SpeedLimitDialog
+from core.settings import Settings, settings_path
+from ui.dialogs import (
+    AboutDialog,
+    NewTaskDialog,
+    OptionsDialog,
+    SpeedLimitDialog,
+    StreamTaskDialog,
+)
 
 CATEGORY_TREE = [
     ("全部任务", ["压缩文件", "文档", "音乐", "程序", "视频"]),
@@ -87,12 +96,16 @@ class DownloadWindow(QMainWindow):
         self.setWindowTitle("IDM-GUI 1.0")
         self.resize(1240, 780)
 
-        self.options = DownloadOptions()
         if data_dir is None:
             data_dir = os.path.join(os.path.expanduser("~"), ".idm-gui")
+        self._settings_path = settings_path(data_dir)
+        self.settings = Settings.load(self._settings_path)
+        self.options = self.settings.options
+
         self.manager = TaskManager(
             os.path.join(data_dir, "tasks"), on_change=self._schedule_refresh
         )
+        self.manager.concurrency = self.settings.concurrency
 
         self._build_menu()
         self._build_toolbar()
@@ -100,11 +113,30 @@ class DownloadWindow(QMainWindow):
         self._build_statusbar()
 
         self._refresh_pending = False
-        self._current_filter = "全部任务"
+        self._current_filter = self.settings.last_filter or "全部任务"
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh)
         self.timer.start(800)
+        self._restore_geometry()
         self._refresh()
+
+    # -- persistence ----------------------------------------------------------
+
+    def _restore_geometry(self) -> None:
+        if self.settings.window_geometry:
+            self.restoreGeometry(self.settings.window_geometry)
+        if self.settings.window_state:
+            self.restoreState(self.settings.window_state)
+
+    def _persist_settings(self) -> None:
+        self.settings.options = self.options
+        self.settings.concurrency = self.manager.concurrency
+        self.settings.last_filter = self._current_filter
+        try:
+            self.settings.save(self._settings_path)
+        except (OSError, TypeError, ValueError):
+            # Losing settings must never stop the app from closing or opening.
+            pass
 
     # -- chrome ---------------------------------------------------------------
 
@@ -116,6 +148,7 @@ class DownloadWindow(QMainWindow):
 
         task_menu = bar.addMenu("任务(&T)")
         task_menu.addAction("新建下载任务…", self.add_task)
+        task_menu.addAction("新建流媒体下载…", self.add_stream_task)
         task_menu.addSeparator()
         task_menu.addAction("继续", self.resume_selected)
         task_menu.addAction("停止", self.pause_selected)
@@ -127,6 +160,9 @@ class DownloadWindow(QMainWindow):
         task_menu.addAction("退出", self.close)
 
         file_menu = bar.addMenu("文件(&F)")
+        file_menu.addAction("导入任务列表…", self.import_tasks)
+        file_menu.addAction("导出任务列表…", self.export_tasks)
+        file_menu.addSeparator()
         file_menu.addAction("打开所在目录", self.open_selected_dir)
         file_menu.addAction("打开文件", self.open_selected_file)
 
@@ -157,6 +193,7 @@ class DownloadWindow(QMainWindow):
             return act
 
         action("新建任务", self._std_icon(QStyle.StandardPixmap.SP_FileDialogNewFolder), self.add_task)
+        action("流媒体", self._std_icon(QStyle.StandardPixmap.SP_DriveFDIcon), self.add_stream_task)
         action("继续", self._std_icon(QStyle.StandardPixmap.SP_MediaPlay), self.resume_selected)
         action("停止", self._std_icon(QStyle.StandardPixmap.SP_MediaStop), self.pause_selected)
         action("全部停止", self._std_icon(QStyle.StandardPixmap.SP_MediaPause), self.pause_all)
@@ -229,6 +266,63 @@ class DownloadWindow(QMainWindow):
         self.manager.resume(task.task_id)
         self._refresh()
 
+    def add_stream_task(self) -> None:
+        dialog = StreamTaskDialog(self, self.settings.default_save_dir or "")
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        url, save_dir, file_name = dialog.result()
+        if not url:
+            QMessageBox.warning(self, "流媒体下载", "请选择要下载的媒体地址。")
+            return
+        task = self.manager.add(url, save_dir, self._fresh_options())
+        if file_name:
+            task.file_name = file_name
+            task.category = guess_category(file_name)
+        self.manager.resume(task.task_id)
+        self._refresh()
+
+    def export_tasks(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出任务列表", "idm-gui-tasks.json", "任务列表 (*.json)"
+        )
+        if not path:
+            return
+        document = self.manager.export_tasks(include_done=True)
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(document, fh, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            QMessageBox.warning(self, "导出任务", f"写入失败：{exc}")
+            return
+        count = len(document["tasks"])
+        self.status.showMessage(f"已导出 {count} 个任务")
+        self._refresh()
+
+    def import_tasks(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入任务列表", "", "任务列表 (*.json)"
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                document = json.load(fh)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "导入任务", f"读取失败：{exc}")
+            return
+        try:
+            created = self.manager.import_tasks(document)
+        except ValueError as exc:
+            QMessageBox.warning(self, "导入任务", str(exc))
+            return
+        if not created:
+            QMessageBox.information(self, "导入任务", "没有可导入的新任务（可能全部已存在）。")
+        else:
+            self.status.showMessage(
+                f"已导入 {len(created)} 个任务（已暂停，点“继续”开始下载）"
+            )
+        self._refresh()
+
     def _fresh_options(self) -> DownloadOptions:
         opts = self.options
         return DownloadOptions(
@@ -297,6 +391,8 @@ class DownloadWindow(QMainWindow):
         self.options.max_bytes_per_second = kbps * 1024
         for task in self.manager.tasks():
             self.manager.set_speed_limit(task.task_id, kbps * 1024)
+        # Remember the global limit for the next launch.
+        self._persist_settings()
 
     def open_selected_dir(self) -> None:
         import subprocess
@@ -329,6 +425,10 @@ class DownloadWindow(QMainWindow):
         if dialog.exec() == dialog.DialogCode.Accepted:
             concurrency = dialog.apply_to(self.options, 4)
             self.manager.concurrency = concurrency
+            # Remember engine tuning and concurrency for the next launch.
+            self.settings.concurrency = concurrency
+            self.settings.max_tasks_default = concurrency
+            self._persist_settings()
 
     def show_about(self) -> None:
         AboutDialog(self).exec()
@@ -426,6 +526,10 @@ class DownloadWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.timer.stop()
+        # Capture window geometry/state so the next launch reopens identically.
+        self.settings.window_geometry = bytes(self.saveGeometry())
+        self.settings.window_state = bytes(self.saveState())
+        self._persist_settings()
         self.manager.shutdown()
         event.accept()
 

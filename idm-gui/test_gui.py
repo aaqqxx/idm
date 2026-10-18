@@ -45,7 +45,7 @@ def main() -> int:
 
     import idm_gui
     from core.downloader import DownloadOptions
-    from ui.dialogs import AboutDialog, NewTaskDialog, OptionsDialog
+    from ui.dialogs import AboutDialog, NewTaskDialog, OptionsDialog, StreamTaskDialog
 
     work = tempfile.mkdtemp(prefix="idmgui-gui-")
 
@@ -87,6 +87,11 @@ def main() -> int:
         check("AboutDialog", True)
     except Exception as exc:  # noqa: BLE001
         check("AboutDialog", False, str(exc))
+    try:
+        StreamTaskDialog(None, "")
+        check("StreamTaskDialog", True)
+    except Exception as exc:  # noqa: BLE001
+        check("StreamTaskDialog", False, str(exc))
 
     print("\n[5] table reflects the manager and its filters")
     download_dir = os.path.join(work, "downloads")
