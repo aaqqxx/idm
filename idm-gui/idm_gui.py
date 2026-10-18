@@ -19,11 +19,12 @@ import sys
 # directory on the import path, so `core` and `ui` resolve as packages.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QAction, QColor, QIcon
-from PyQt6.QtWidgets import (
+from qt import (
+    QAction,
     QApplication,
+    QColor,
     QHeaderView,
+    QIcon,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -33,11 +34,13 @@ from PyQt6.QtWidgets import (
     QStyle,
     QTableWidget,
     QTableWidgetItem,
+    QTimer,
     QToolBar,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+    Qt,
 )
 
 from core.downloader import (
@@ -79,13 +82,14 @@ COLUMNS = ["名称", "大小", "状态", "剩余时间", "传输速度", "进度
 
 
 class DownloadWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, data_dir: str | None = None) -> None:
         super().__init__()
         self.setWindowTitle("IDM-GUI 1.0")
         self.resize(1240, 780)
 
         self.options = DownloadOptions()
-        data_dir = os.path.join(os.path.expanduser("~"), ".idm-gui")
+        if data_dir is None:
+            data_dir = os.path.join(os.path.expanduser("~"), ".idm-gui")
         self.manager = TaskManager(
             os.path.join(data_dir, "tasks"), on_change=self._schedule_refresh
         )

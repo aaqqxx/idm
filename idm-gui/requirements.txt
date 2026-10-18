@@ -1,2 +1,7 @@
-PyQt6>=6.6
+# The GUI runs on either binding. PyQt5 is the safer default on Windows,
+# where PyQt6 refuses to load without the WinRT API-set DLLs
+# (api-ms-win-core-winrt-*). Install one of these:
+#   pip install PyQt5
+#   pip install PyQt6
+PyQt5>=5.15
 cryptography>=42.0

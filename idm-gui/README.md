@@ -29,12 +29,12 @@ Requires Python 3.10+.
 pip install -r requirements.txt
 ```
 
-### Windows note
-
-PyQt6 needs the Microsoft Visual C++ runtime and the WinRT API-set DLLs
-(`api-ms-win-core-winrt-l1-1-0.dll`). If `import PyQt6.QtWidgets` fails with
-"DLL load failed", install the **Microsoft Visual C++ Redistributable
-2015-2022 (x64)** from Microsoft, or use PyQt5 instead.
+The GUI runs on either **PyQt5 or PyQt6**; `qt.py` picks whichever imports and
+bridges the API differences, so the rest of the code is written once. PyQt5 is
+the recommended default on Windows: PyQt6 refuses to load without the WinRT
+API-set DLLs (`api-ms-win-core-winrt-*`) that some systems lack, failing with
+"DLL load failed while importing QtCore". If that happens, either install the
+**Microsoft Visual C++ Redistributable 2015-2022 (x64)**, or simply use PyQt5.
 
 ## Run
 
@@ -50,6 +50,7 @@ against a local HTTP server, no network needed:
 ```bash
 python test_core.py    # 59 checks: HTTP, HLS, DASH, resume, task persistence
 python test_ftp.py     # 28 checks: FTP, driven by an in-process FTP server
+python test_gui.py     # 12 checks: window structure, on whichever Qt binding
 ```
 
 `test_core.py` covers formatting, filename derivation, HLS and DASH parsing,
