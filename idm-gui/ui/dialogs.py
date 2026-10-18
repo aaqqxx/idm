@@ -30,6 +30,11 @@ def _default_save_dir() -> str:
     return os.path.join(os.path.expanduser("~"), "Downloads")
 
 
+#: Maps the cookie-source combo index to the browser name yt-dlp expects.
+#: The first entry ("") means "do not read cookies".
+_COOKIE_BROWSERS = ("", "firefox", "chrome", "edge", "chromium", "brave", "opera", "vivaldi")
+
+
 class NewTaskDialog(QDialog):
     """Collects a URL, destination folder and file name for a new download."""
 
@@ -270,9 +275,18 @@ class OptionsDialog(QDialog):
         self.user_agent = QLineEdit(options.user_agent)
         self.proxy = QLineEdit(options.proxy)
         self.proxy.setPlaceholderText("如 http://127.0.0.1:7890（Clash 默认），留空直连")
+        self.cookie_browser = QComboBox()
+        # Order matters: index maps to the value in _COOKIE_BROWSERS below.
+        for label in ("不读取", "Firefox", "Chrome", "Edge", "Chromium", "Brave", "Opera", "Vivaldi"):
+            self.cookie_browser.addItem(label)
+        self.cookie_browser.setCurrentIndex(
+            _COOKIE_BROWSERS.index(options.cookies_from_browser)
+            if options.cookies_from_browser in _COOKIE_BROWSERS else 0
+        )
         net_form.addRow("Referer:", self.referer)
         net_form.addRow("User-Agent:", self.user_agent)
         net_form.addRow("代理:", self.proxy)
+        net_form.addRow("从浏览器读取 Cookie:", self.cookie_browser)
         self.resume = QCheckBox("启用断点续传")
         self.resume.setChecked(options.enable_resume)
         net_form.addRow(self.resume)
@@ -296,6 +310,7 @@ class OptionsDialog(QDialog):
         options.referer = self.referer.text().strip()
         options.user_agent = self.user_agent.text().strip() or options.user_agent
         options.proxy = self.proxy.text().strip()
+        options.cookies_from_browser = _COOKIE_BROWSERS[self.cookie_browser.currentIndex()]
         options.enable_resume = self.resume.isChecked()
         quality = {0: 0, 1: 1080, 2: 720, 3: 480, 4: 360}[self.quality.currentIndex()]
         options.prefer_height = quality

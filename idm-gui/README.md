@@ -135,6 +135,12 @@ needed. The app detects supported sites (YouTube, Vimeo, Bilibili, Youku,
 iQiyi, X/Twitter, Facebook, Instagram, TikTok, Twitch, SoundCloud and more)
 and routes them to yt-dlp, which resolves the real media.
 
+YouTube often answers an anonymous request with *"Sign in to confirm you're
+not a bot"*. The fix is to hand yt-dlp your browser's login cookies: open
+`?? -> ??` and pick your browser under *?????? Cookie* (Firefox /
+Chrome / Edge / ...). Log in to YouTube in that browser first so the cookie is
+present. Leave it on *???* to disable.
+
 Requirements, both optional but needed for video pages:
 
 - `pip install yt-dlp` (and `pip install -U yt-dlp` to keep it current -- sites

@@ -344,6 +344,7 @@ class DownloadWindow(QMainWindow):
             password=opts.password,
             user_agent=opts.user_agent,
             proxy=opts.proxy,
+            cookies_from_browser=opts.cookies_from_browser,
         )
 
     def selected_task(self) -> Task | None:

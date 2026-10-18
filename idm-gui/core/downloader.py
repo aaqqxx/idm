@@ -93,6 +93,11 @@ class DownloadOptions:
     # HTTP/SOCKS proxy for every request, e.g. "http://127.0.0.1:7890" (Clash)
     # or "socks5://127.0.0.1:1080". Empty means a direct connection.
     proxy: str = ""
+    # yt-dlp reads login cookies straight from a browser profile to get past
+    # YouTube's "confirm you're not a bot" wall. One of: "", "firefox",
+    # "chrome", "edge", "chromium", "brave", "opera", "vivaldi", "safari".
+    # Empty disables it.
+    cookies_from_browser: str = ""
 
 
 @dataclass

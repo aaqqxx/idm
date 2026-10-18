@@ -160,6 +160,11 @@ class YtDlpDownloader:
             # Keep intermediate files predictable and clean.
             "paths": {"home": save_dir},
         }
+        browser = (self.opts.cookies_from_browser or "").strip().lower()
+        if browser:
+            # yt-dlp takes (browser, profile, keyring, container); only the
+            # browser name is required, the rest default sensibly.
+            ydl_opts["cookiesfrombrowser"] = (browser, None, None, None)
         if has_ffmpeg:
             ydl_opts["merge_output_format"] = "mp4"
         else:

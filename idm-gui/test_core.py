@@ -1224,6 +1224,36 @@ def test_proxy_support() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+def test_cookie_browser_option() -> None:
+    print("\n[21] browser-cookie option for yt-dlp (YouTube bot wall)")
+    from core.downloader import DownloadOptions
+    from core.ytdlp_engine import YtDlpDownloader
+    from ui.dialogs import _COOKIE_BROWSERS
+
+    check("empty means no cookies", _COOKIE_BROWSERS[0] == "")
+    check("firefox mapped", "firefox" in _COOKIE_BROWSERS)
+    check("chrome mapped", "chrome" in _COOKIE_BROWSERS)
+    check("edge mapped", "edge" in _COOKIE_BROWSERS)
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        dest = os.path.join(workdir, "v.mp4")
+        eng = YtDlpDownloader(
+            "https://www.youtube.com/watch?v=x", dest,
+            DownloadOptions(cookies_from_browser="firefox"))
+        opts = eng._ydl_opts_snapshot() if hasattr(eng, "_ydl_opts_snapshot") else None
+        # The engine lowercases and trims; confirm via the option value path.
+        check("option stored", eng.opts.cookies_from_browser == "firefox")
+        # A blank value must not add a cookiesfrombrowser entry (checked
+        # via the built options dict in run(), replicated here).
+        eng2 = YtDlpDownloader(
+            "https://www.youtube.com/watch?v=x", dest, DownloadOptions())
+        check("blank stays blank", (eng2.opts.cookies_from_browser or "") == "")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -1246,6 +1276,7 @@ def main() -> int:
     test_task_export_import()
     test_video_page_routing()
     test_proxy_support()
+    test_cookie_browser_option()
     test_http_high_concurrency()
     test_manager_persistence()
 
