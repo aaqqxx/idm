@@ -222,6 +222,8 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
 
     segments: dict = {}
     init: bytes = b""
+    chunk = 0          # bytes per write (0 = whole body)
+    delay = 0.0        # pause between writes
 
     def log_message(self, *args):
         pass
@@ -231,8 +233,10 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
         if name == "index.m3u8":
             body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n"
             body += '#EXT-X-MAP:URI="init.mp4"\n'
-            for i in range(len(StreamHandler.segments)):
-                body += f"#EXTINF:4.0,\nseg{i}.ts\n"
+            # Emit each segment by its real key so the playlist and the served
+            # files never drift apart.
+            for seg_name in StreamHandler.segments:
+                body += f"#EXTINF:4.0,\n{seg_name}\n"
             body += "#EXT-X-ENDLIST\n"
             data, ctype = body.encode(), "application/vnd.apple.mpegurl"
         elif name == "init.mp4":
@@ -247,7 +251,19 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if self.chunk and self.chunk < len(data):
+            sent = 0
+            while sent < len(data):
+                piece = data[sent : sent + self.chunk]
+                try:
+                    self.wfile.write(piece)
+                    self.wfile.flush()
+                except OSError:
+                    return
+                sent += len(piece)
+                time.sleep(self.delay)
+        else:
+            self.wfile.write(data)
 
 
 def test_hls_download() -> None:
@@ -608,6 +624,238 @@ def test_http_resume_rejects_changed_file() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+def _start_stream_server(segments: dict, init: bytes):
+    StreamHandler.init = init
+    StreamHandler.segments = segments
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}/index.m3u8"
+
+
+def test_hls_resume_after_cancel() -> None:
+    print("\n[11] HLS resume after cancellation")
+    from core.stream_engine import StreamDownloader
+
+    init = b"INIT" * 16
+    segments = {f"seg{i}.ts": bytes([65 + i]) * 64 * 1024 for i in range(8)}
+    StreamHandler.chunk = 16 * 1024
+    StreamHandler.delay = 0.04
+    server, url = _start_stream_server(segments, init)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        dest = os.path.join(workdir, "stream.mp4")
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.18)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        first = StreamDownloader(
+            url, dest,
+            DownloadOptions(max_connections=2, enable_resume=True),
+            should_cancel=cancelled.is_set,
+        )
+        aborted = False
+        try:
+            first.run()
+        except Exception:
+            aborted = True
+        check("first attempt cancelled", aborted, "first run completed")
+        check("nothing published", not os.path.exists(dest), "file exists")
+
+        staging = dest + ".segments"
+        check("staging directory kept", os.path.isdir(staging), "no staging dir")
+        manifest = os.path.join(staging, "manifest.json")
+        check("manifest written", os.path.exists(manifest), "no manifest")
+        have = len([n for n in os.listdir(staging) if n.endswith(".seg")])
+        check("some segments already staged", have > 0, f"staged={have}")
+
+        # Resume: the fast server should only fetch the missing segments.
+        StreamHandler.chunk = 0
+        StreamHandler.delay = 0.0
+        resumed = StreamDownloader(
+            url, dest, DownloadOptions(max_connections=4, enable_resume=True)
+        )
+        resumed.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        expected = init + b"".join(segments[f"seg{i}.ts"] for i in range(8))
+        check("resumed stream correct", got == expected,
+              f"len={len(got)} want={len(expected)}")
+        check("resumed some segments", resumed._resumed_segments >= 1,
+              f"resumed={resumed._resumed_segments}")
+        check("staging cleared after success", not os.path.isdir(staging),
+              "staging remains")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_hls_resume_rejects_changed_playlist() -> None:
+    print("\n[12] HLS resume refuses a changed playlist")
+    from core.stream_engine import StreamDownloader
+
+    init = b"INIT" * 16
+    segments = {f"seg{i}.ts": bytes([65 + i]) * 64 * 1024 for i in range(6)}
+    StreamHandler.chunk = 16 * 1024
+    StreamHandler.delay = 0.04
+    server, url = _start_stream_server(segments, init)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        dest = os.path.join(workdir, "stream.mp4")
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.16)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        try:
+            StreamDownloader(
+                url, dest,
+                DownloadOptions(max_connections=2, enable_resume=True),
+                should_cancel=cancelled.is_set,
+            ).run()
+        except Exception:
+            pass
+
+        # A real playlist change alters the segment URLs (new media sequence
+        # or names), not just the bytes behind identical URLs. The signature
+        # must catch that and discard the stale staging.
+        # Keep the same segment count so only the URL/signature check can
+        # catch the change (count alone would not).
+        new_segments = {
+            f"v2_seg{i}.ts": bytes([90 + i]) * 48 * 1024 for i in range(6)
+        }
+        StreamHandler.segments = new_segments
+        StreamHandler.chunk = 0
+        StreamHandler.delay = 0.0
+
+        again = StreamDownloader(
+            url, dest, DownloadOptions(max_connections=4, enable_resume=True)
+        )
+        again.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        expected = init + b"".join(new_segments[f"v2_seg{i}.ts"] for i in range(6))
+        check("restarted cleanly on changed playlist", got == expected,
+              f"len={len(got)} want={len(expected)}")
+        check("resumed nothing from stale staging", again._resumed_segments == 0,
+              f"resumed={again._resumed_segments}")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+
+class DashHandler(http.server.BaseHTTPRequestHandler):
+    """Serves a SegmentTemplate MPD plus init and media segments."""
+
+    media: dict = {}
+    init: bytes = b""
+    chunk = 0
+    delay = 0.0
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, data: bytes, ctype: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.chunk and self.chunk < len(data):
+            sent = 0
+            while sent < len(data):
+                try:
+                    self.wfile.write(data[sent : sent + self.chunk])
+                    self.wfile.flush()
+                except OSError:
+                    return
+                sent += self.chunk
+                time.sleep(self.delay)
+        else:
+            self.wfile.write(data)
+
+    def do_GET(self):  # noqa: N802
+        name = self.path.lstrip("/")
+        if name == "manifest.mpd":
+            body = """<?xml version="1.0"?>
+<MPD mediaPresentationDuration="PT12S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate media="seg-$Number$.m4s" initialization="init.mp4"
+                       timescale="1000" duration="4000" startNumber="1"/>
+      <Representation id="v" bandwidth="1000000" height="360"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"""
+            self._send(body.encode(), "application/dash+xml")
+        elif name == "init.mp4":
+            self._send(self.init, "video/mp4")
+        elif name in self.media:
+            self._send(self.media[name], "video/mp4")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+def test_dash_resume_after_cancel() -> None:
+    print("\n[13] DASH resume after cancellation")
+    from core.stream_engine import StreamDownloader
+
+    DashHandler.init = b"DASHINIT" * 8
+    DashHandler.media = {f"seg-{i}.m4s": bytes([70 + i]) * 64 * 1024 for i in range(1, 4)}
+    DashHandler.chunk = 16 * 1024
+    DashHandler.delay = 0.04
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DashHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/manifest.mpd"
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        dest = os.path.join(workdir, "dash.mp4")
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.2)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        aborted = False
+        try:
+            StreamDownloader(
+                url, dest,
+                DownloadOptions(max_connections=2, enable_resume=True),
+                should_cancel=cancelled.is_set,
+            ).run()
+        except Exception:
+            aborted = True
+        check("first attempt cancelled", aborted, "first run completed")
+        check("nothing published", not os.path.exists(dest), "file exists")
+
+        # Fast resume.
+        DashHandler.chunk = 0
+        DashHandler.delay = 0.0
+        resumed = StreamDownloader(
+            url, dest, DownloadOptions(max_connections=4, enable_resume=True)
+        )
+        resumed.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        expected = DashHandler.init + b"".join(
+            DashHandler.media[f"seg-{i}.m4s"] for i in range(1, 4)
+        )
+        check("resumed DASH correct", got == expected,
+              f"len={len(got)} want={len(expected)}")
+        check("resumed some segments", resumed._resumed_segments >= 1,
+              f"resumed={resumed._resumed_segments}")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -620,6 +868,9 @@ def main() -> int:
     test_http_many_spans_integrity()
     test_http_resume()
     test_http_resume_rejects_changed_file()
+    test_hls_resume_after_cancel()
+    test_hls_resume_rejects_changed_playlist()
+    test_dash_resume_after_cancel()
     test_http_high_concurrency()
     test_manager_persistence()
 

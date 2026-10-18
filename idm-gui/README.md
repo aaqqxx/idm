@@ -48,15 +48,15 @@ The engines are Qt-free, so they can be checked headlessly — real transfers
 against a local HTTP server, no network needed:
 
 ```bash
-python test_core.py    # 45 checks: HTTP, HLS, DASH, resume, task persistence
+python test_core.py    # 59 checks: HTTP, HLS, DASH, resume, task persistence
 python test_ftp.py     # 28 checks: FTP, driven by an in-process FTP server
 ```
 
 `test_core.py` covers formatting, filename derivation, HLS and DASH parsing,
 real segmented HTTP downloads verified byte-for-byte (including a
 high-concurrency case that catches span double-writes), an end-to-end HLS
-stream assembly, cancellation, resume after cancellation, refusal to resume
-against a changed remote file, and task persistence.
+stream assembly, cancellation, HLS and DASH resume after cancellation,
+refusal to resume against a changed playlist, and task persistence.
 
 `test_ftp.py` runs against a purpose-built in-process FTP server
 (`test_ftp_server.py`) that can inject faults. It covers single and parallel
@@ -82,5 +82,10 @@ cancellation, and resume (including rejecting a file whose MDTM changed).
   each byte span, and the remote object's validator (``ETag``/``Last-Modified``
   for HTTP, ``MDTM`` for FTP) must still match, otherwise the staged bytes are
   discarded and the file is fetched again from the start.
+- HLS and DASH resume one segment at a time: finished segments are stored as
+  individual files in a ``.segments`` staging directory, and a manifest records
+  a signature of the playlist (manifest text plus segment URLs). A resume with
+  a different signature discards the staging instead of stitching to the wrong
+  stream. Finished files have their staging removed once published.
 - ``ftps://`` is rejected explicitly; only plain ``ftp://`` is supported.
 - AES-128 HLS segments require the optional ``cryptography`` package.
