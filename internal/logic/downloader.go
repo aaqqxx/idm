@@ -24,6 +24,10 @@ const (
 	MetadataKeyElapsedMS    = "elapsed-ms"
 	MetadataKeyRemoteName   = "remote-name"
 	MetadataKeySupportsRage = "supports-range"
+	MetadataKeyKind         = "kind"
+	MetadataKeyHeight       = "height"
+	MetadataKeyBandwidth    = "bandwidth"
+	MetadataKeyEncrypted    = "encrypted"
 )
 
 type Downloader interface {
@@ -69,6 +73,22 @@ func (h *httpDownloader) Download(ctx context.Context, fileName string) (map[str
 
 	eng := h.cfg.Engine.Normalize()
 
+	reqOpts := download.RequestOptions{
+		UserAgent: eng.UserAgent,
+		Headers:   eng.Headers,
+		Referer:   eng.Referer,
+		Cookies:   eng.Cookies,
+		Username:  eng.Username,
+		Password:  eng.Password,
+	}
+
+	// Streams (HLS/DASH) are many small resources rather than one ranged
+	// object, so they get their own pool-based path. Detection is content
+	// based, not extension based, because signed URLs usually hide it.
+	if eng.EnableStreamDetection && download.URLLooksLikeStream(h.url) {
+		return h.downloadStream(ctx, fileName, eng, reqOpts, logger)
+	}
+
 	var lastLog time.Time
 	res, err := download.RunSession(ctx, download.SessionConfig{
 		URL:          h.url,
@@ -87,14 +107,7 @@ func (h *httpDownloader) Download(ctx context.Context, fileName string) (map[str
 		NoOverwrite:        eng.NoOverwrite,
 		DisablePreallocate: eng.DisablePreallocate,
 
-		Request: download.RequestOptions{
-			UserAgent: eng.UserAgent,
-			Headers:   eng.Headers,
-			Referer:   eng.Referer,
-			Cookies:   eng.Cookies,
-			Username:  eng.Username,
-			Password:  eng.Password,
-		},
+		Request: reqOpts,
 
 		SinkFactory: func(ctx context.Context, _ string) (download.Sink, error) {
 			return h.files.Sink(ctx, fileName)
@@ -152,4 +165,77 @@ func mustParseDuration(raw string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+// downloadStream fetches an HLS or DASH presentation into a single local file.
+// Segments are fetched concurrently and appended in playlist order, so the
+// result is directly playable.
+func (h *httpDownloader) downloadStream(
+	ctx context.Context,
+	fileName string,
+	eng configs.Engine,
+	reqOpts download.RequestOptions,
+	logger *zap.Logger,
+) (map[string]any, error) {
+	var lastLog time.Time
+
+	res, err := download.RunMedia(ctx, download.MediaOptions{
+		URL:          h.url,
+		SavePath:     fileName,
+		PreferHeight: eng.PreferHeight,
+		Connections:  eng.MaxConnections,
+		BufferSize:   eng.BufferSize,
+		IdleTimeout:  mustParseDuration(eng.IdleTimeout, 30*time.Second),
+		MaxRetries:   eng.MaxRetries,
+		Request:      reqOpts,
+		Throttle:     download.NewThrottle(eng.MaxBytesPerSecond),
+		DisableResume: !eng.EnableResume,
+		StateDir:     eng.StateDirectory,
+		Progress: func(p download.Progress) {
+			now := time.Now()
+			if now.Sub(lastLog) < 5*time.Second && p.Completed != p.Total {
+				return
+			}
+			lastLog = now
+			pct := 0.0
+			if p.Total > 0 {
+				pct = float64(p.Completed) / float64(p.Total) * 100
+			}
+			logger.Info("stream progress",
+				zap.Int64("segments_done", p.Completed),
+				zap.Int64("segments_total", p.Total),
+				zap.Float64("percent", pct),
+				zap.Int("active", p.Active),
+				zap.Int64("bytes", p.Bytes),
+			)
+		},
+	})
+	if err != nil {
+		logger.With(zap.Error(err)).Error("stream download failed")
+		return nil, fmt.Errorf("stream download %s: %w", h.url, err)
+	}
+
+	logger.Info("stream download complete",
+		zap.String("kind", res.Kind),
+		zap.Int("segments", res.Segments),
+		zap.Int64("bytes", res.Bytes),
+		zap.Int("height", res.Height),
+		zap.Int("bandwidth", res.Bandwidth),
+		zap.Bool("encrypted", res.Encrypted),
+		zap.Bool("resumed", res.Resumed),
+		zap.Duration("elapsed", res.Elapsed),
+	)
+
+	return map[string]any{
+		MetadataKeyFileName:    fileName,
+		MetadataKeyKind:        res.Kind,
+		MetadataKeySize:        res.Bytes,
+		MetadataKeySegments:    res.Segments,
+		MetadataKeyConnections: res.Concurrency,
+		MetadataKeyResumed:     res.Resumed,
+		MetadataKeyElapsedMS:   res.Elapsed.Milliseconds(),
+		MetadataKeyHeight:      res.Height,
+		MetadataKeyBandwidth:   res.Bandwidth,
+		MetadataKeyEncrypted:   res.Encrypted,
+	}, nil
 }

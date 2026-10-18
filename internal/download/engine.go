@@ -66,6 +66,11 @@ type Progress struct {
 	Active    int
 	Segments  int
 	BytesPerS int64
+
+	// Bytes is the number of payload bytes already committed to disk. For
+	// segmented transfers it mirrors Completed; for stream downloads it is
+	// the real unit of progress.
+	Bytes int64
 }
 
 // Result summarises a completed transfer.

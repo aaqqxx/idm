@@ -49,6 +49,34 @@ controller). The constants below are the actual values from that binary.
 | No bandwidth control | Shared token bucket caps aggregate rate |
 | Fragmented on out-of-order writes | Full size preallocated before transfer starts |
 | Can't download Referer/Cookie/authed links | `Request` options: headers, Referer, cookies, Basic Auth |
+| Stream downloads need external ffmpeg | Native HLS + DASH with AES-128 decryption |
+| Whole stream pinned in memory | Segments staged on disk: 120 MiB stream ≈ 8 MiB heap |
+
+### Adaptive streaming (HLS / DASH)
+
+`.m3u8` and `.mpd` URLs are routed to a separate stream engine
+(`internal/download/hls.go`, `dash.go`, `media.go`). Format detection is by
+**content**, not extension, because signed URLs routinely hide it.
+
+- **HLS**: master → media playlist walk, `EXT-X-BYTERANGE` slicing,
+  `EXT-X-MAP` init segments, and AES-128-CBC decryption (PKCS#7 trim, IV
+  derived from the media sequence when absent).
+- **DASH**: `SegmentTemplate` (number- and time-based), `SegmentTimeline`,
+  `SegmentList`, ISO-8601 durations, `$Number%05d$` padding, and init segments.
+- **Rendition selection**: `prefer_height` picks the largest rendition that fits
+  (e.g. 720 → the 720p variant), falling back to the best available.
+- **Segments are staged on disk**, then concatenated in index order and
+  published atomically via `.part` + rename. A long stream therefore costs a
+  flat amount of memory: a 120 MiB transfer peaks at ~8 MiB of heap.
+- **Resume** reuses already-staged segments, so an interrupted stream does not
+  refetch its whole prefix.
+
+```yaml
+download:
+  engine:
+    enable_stream_detection: true
+    prefer_height: 0   # 1080 / 720 / ...; 0 = best available
+```
 
 ### Tuning
 
@@ -73,6 +101,9 @@ download:
     cookies: []              # ["session=abc123"]
     username: ""             # HTTP Basic Auth
     password: ""
+    # Streaming:
+    enable_stream_detection: true
+    prefer_height: 0
 ```
 
 ### Tests

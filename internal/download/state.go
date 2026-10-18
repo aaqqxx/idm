@@ -123,31 +123,8 @@ func SaveCheckpoint(path string, c *Checkpoint) error {
 	if err != nil {
 		return fmt.Errorf("download: encode checkpoint: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("download: create checkpoint dir: %w", err)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".ckpt-*")
-	if err != nil {
-		return fmt.Errorf("download: create checkpoint temp: %w", err)
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("download: write checkpoint: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("download: sync checkpoint: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("download: close checkpoint: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("download: commit checkpoint: %w", err)
+	if err := writeFileAtomic(path, raw); err != nil {
+		return err
 	}
 	return nil
 }
@@ -173,4 +150,63 @@ func SnapshotCheckpoint(p Probe, table *SegmentTable, savePath string) *Checkpoi
 		SavePath:     savePath,
 		Segments:     table.Segments(),
 	}
+}
+
+// loadJSON reads and decodes a JSON file. A missing file returns (nil, nil) so
+// callers treat "no state" as a normal case rather than an error.
+func loadJSON[T any](path string) (*T, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("download: read state: %w", err)
+	}
+	var v T
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("download: decode state: %w", err)
+	}
+	return &v, nil
+}
+
+// saveJSON writes a JSON file atomically.
+func saveJSON[T any](path string, v *T) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("download: encode state: %w", err)
+	}
+	return writeFileAtomic(path, raw)
+}
+
+// writeFileAtomic writes data to path via a temp sibling and rename, so a
+// crash never leaves a half-written file behind.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("download: create state dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".state-*")
+	if err != nil {
+		return fmt.Errorf("download: create state temp: %w", err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("download: write state: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("download: sync state: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("download: close state: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("download: commit state: %w", err)
+	}
+	return nil
 }

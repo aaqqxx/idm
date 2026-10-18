@@ -84,6 +84,13 @@ type Engine struct {
 	// Username/Password enable HTTP Basic Auth.
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
+
+	// EnableStreamDetection routes .m3u8/.mpd URLs to the HLS/DASH engine.
+	EnableStreamDetection bool `yaml:"enable_stream_detection"`
+
+	// PreferHeight selects a video rendition by height for streams. Zero picks
+	// the best available.
+	PreferHeight int `yaml:"prefer_height"`
 }
 
 func DefaultEngine() Engine {
@@ -109,6 +116,9 @@ func DefaultEngine() Engine {
 		Cookies:  nil,
 		Username: "",
 		Password: "",
+
+		EnableStreamDetection: true,
+		PreferHeight:          0,
 	}
 }
 

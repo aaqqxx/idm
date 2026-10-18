@@ -64,3 +64,6 @@ download:
     cookies: [] # e.g. ["session=abc123"]
     username: "" # HTTP Basic Auth
     password: ""
+    # Adaptive streaming (HLS/DASH) support:
+    enable_stream_detection: true # route .m3u8/.mpd to the stream engine
+    prefer_height: 0 # video rendition by height (1080, 720, ...); 0 = best
