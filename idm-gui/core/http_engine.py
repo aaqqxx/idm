@@ -447,9 +447,13 @@ class HttpDownloader:
         self._downloaded = resume_bytes
         self._last_bytes = resume_bytes
 
-        # Split once, up front: each large span becomes a handful of fair-share
-        # pieces that a free worker can claim whole. No splitting happens on
-        # the hot path afterwards.
+        # A resumed plan can hold fragments written by an older run; coalesce
+        # adjacent spans first so resume costs one request per range. A fresh
+        # plan is already well-formed, so it skips the merge. Either way the
+        # remaining work is then split once to fair shares for this run's
+        # connection count.
+        if resume_bytes > 0:
+            self._coalesce()
         self._split_plan()
 
         try:
@@ -518,9 +522,14 @@ class HttpDownloader:
                     if s.start > cursor:
                         normalised.append(Span(cursor, s.start - 1))
                     elif s.start < cursor:
+                        # Overlapping entry: keep only the uncovered tail and
+                        # rebase done so it stays a prefix of the new range.
+                        s.done = max(0, s.done - (cursor - s.start))
                         s.start = cursor
                         if s.start > s.end:
                             continue
+                    # done can never exceed the span length it now covers.
+                    s.done = min(s.done, s.end - s.start + 1)
                     normalised.append(s)
                     cursor = s.end + 1
                 if cursor < size:
@@ -537,6 +546,39 @@ class HttpDownloader:
             spans.append(Span(offset, end))
             offset = end + 1
         return spans
+
+    def coalesce_spans(self, spans: list[Span]) -> list[Span]:
+        """Merge adjacent spans into whole runs so resume streams big ranges.
+
+        A checkpoint written before the plan fix can hold thousands of ~110 KiB
+        fragments; resuming them as-is replays one TLS handshake per fragment,
+        which on a high-latency link destroys throughput. This merges adjacent
+        spans back into large contiguous ranges, then ``_split_plan`` divides
+        only the remaining work into one piece per connection.
+
+        Merging never discards downloaded data: a span is absorbed into the
+        one before it only when that predecessor is fully written (so the
+        absorbed prefix stays contiguous) or when the span itself has not
+        started (so there is nothing to lose). ``done`` always stays a prefix
+        count, which is exactly the resume offset.
+        """
+        spans = sorted(spans, key=lambda s: s.start)
+        merged: list[Span] = []
+        for span in spans:
+            if merged and merged[-1].end + 1 == span.start:
+                prev = merged[-1]
+                prev_complete = prev.done == prev.length
+                if prev_complete or span.done == 0:
+                    prefix = prev.length if prev_complete else prev.done
+                    prev.end = span.end
+                    prev.done = min(prefix + span.done, prev.length)
+                    continue
+            merged.append(span)
+        return merged
+
+    def _coalesce(self) -> None:
+        with self._lock:
+            self._spans = self.coalesce_spans(self._spans)
 
     def _transfer_all(self) -> None:
         """Drive workers until every span completes or one fails outright."""

@@ -222,6 +222,38 @@ class FTPDownloader:
                         self._spans.append(tail)
                         changed = True
 
+    def coalesce_spans(self, spans: list[Span]) -> list[Span]:
+        """Merge adjacent spans into whole runs so resume streams big ranges.
+
+        A checkpoint written before the plan fix can hold thousands of ~110 KiB
+        fragments; resuming them as-is replays one control+data connection per
+        fragment. This merges adjacent spans back into large contiguous ranges,
+        then ``_split_plan`` divides only the remaining work into one piece per
+        connection.
+
+        Merging never discards downloaded data: a span is absorbed into the one
+        before it only when that predecessor is fully written or when the span
+        itself has not started. ``done`` always stays a prefix count, which is
+        exactly the resume offset.
+        """
+        spans = sorted(spans, key=lambda s: s.start)
+        merged: list[Span] = []
+        for span in spans:
+            if merged and merged[-1].end + 1 == span.start:
+                prev = merged[-1]
+                prev_complete = prev.done == prev.length
+                if prev_complete or span.done == 0:
+                    prefix = prev.length if prev_complete else prev.done
+                    prev.end = span.end
+                    prev.done = min(prefix + span.done, prev.length)
+                    continue
+            merged.append(span)
+        return merged
+
+    def _coalesce(self) -> None:
+        with self._lock:
+            self._spans = self.coalesce_spans(self._spans)
+
     def _release(self, span: Span) -> None:
         """Give a span back so another worker can retry it."""
         with self._lock:
@@ -384,9 +416,12 @@ class FTPDownloader:
         self._downloaded = resume_bytes
         self._last_bytes = resume_bytes
 
-        # Split once, up front: each large span becomes a handful of fair-share
-        # pieces that a free worker can claim whole. No splitting happens on
-        # the hot path afterwards.
+        # A resumed plan can hold fragments written by an older run; coalesce
+        # adjacent spans first so resume costs one request per range. A fresh
+        # plan is already well-formed, so it skips the merge. Then split the
+        # remaining work once to fair shares for this run's connection count.
+        if resume_bytes > 0:
+            self._coalesce()
         self._split_plan()
 
         threads: list[threading.Thread] = []
@@ -480,10 +515,14 @@ class FTPDownloader:
                     if s.start > cursor:
                         normalised.append(Span(cursor, s.start - 1))
                     elif s.start < cursor:
-                        # Overlapping entries: trim to the uncovered part.
+                        # Overlapping entries: keep only the uncovered tail and
+                        # rebase done so it stays a prefix of the new range.
+                        s.done = max(0, s.done - (cursor - s.start))
                         s.start = cursor
                         if s.start > s.end:
                             continue
+                    # done can never exceed the span length it now covers.
+                    s.done = min(s.done, s.end - s.start + 1)
                     normalised.append(s)
                     cursor = s.end + 1
                 if cursor < size:

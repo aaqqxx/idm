@@ -904,6 +904,72 @@ def test_http_plan_is_not_shredded() -> None:
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
+
+def test_http_resume_coalesces_fragments() -> None:
+    print("\n[15] HTTP resume merges shards from an old fragmented checkpoint")
+    # A checkpoint written before the plan fix can list thousands of ~110 KiB
+    # spans. Resuming must merge adjacent spans back into big ranges, or the
+    # resume replays one TLS handshake per fragment. Fake a fragmented
+    # checkpoint plus its .part file, then resume against the local server.
+    import json
+    from core.downloader import Checkpoint, checkpoint_path
+    from core.http_engine import HttpDownloader
+
+    size = 4 * 1024 * 1024
+    payload = bytes((i * 7 + 13) % 251 for i in range(size))
+    server, url = start_server(payload)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        dest = os.path.join(workdir, "file.bin")
+        # Stage the .part with the first half of the real bytes.
+        half = size // 2
+        with open(dest + ".part", "wb") as fh:
+            fh.write(payload[:half])
+            fh.truncate(size)
+        # Fragment the plan into 128 KiB spans and mark the first ~half done,
+        # mimicking a plan built by the old claim-time shredding loop.
+        frag = 128 * 1024
+        segments = []
+        off = 0
+        while off < size:
+            end = min(off + frag - 1, size - 1)
+            done = (end - off + 1) if end < half else 0
+            segments.append({"start": off, "end": end, "done": done})
+            off = end + 1
+        n_frag = len(segments)
+        check("fixture really is fragmented", n_frag > 16, f"spans={n_frag}")
+
+        probe_server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), RangeHandler)
+        RangeHandler.payload = payload
+        threading.Thread(target=probe_server.serve_forever, daemon=True).start()
+        real_url = f"http://127.0.0.1:{probe_server.server_address[1]}/file.bin"
+        state_dir = os.path.join(workdir, ".checkpoints")
+        ck = Checkpoint(checkpoint_path(state_dir, real_url, dest))
+        validator = ""
+        ck.save(real_url, size, validator, segments)
+
+        engine = HttpDownloader(
+            real_url, dest,
+            DownloadOptions(max_connections=4, hard_cap=8,
+                            min_chunk_size=256 * 1024,
+                            min_work_unit=256 * 1024,
+                            enable_resume=True),
+        )
+        engine.run()
+        spans_after = len(engine._spans)
+        check("resume compacted the plan", spans_after <= 16,
+              f"spans={spans_after} (was {n_frag})")
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("resumed file is correct", got == payload,
+              f"len={len(got)} want={len(payload)}")
+        probe_server.shutdown()
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -920,6 +986,7 @@ def main() -> int:
     test_hls_resume_rejects_changed_playlist()
     test_dash_resume_after_cancel()
     test_http_plan_is_not_shredded()
+    test_http_resume_coalesces_fragments()
     test_http_high_concurrency()
     test_manager_persistence()
 
