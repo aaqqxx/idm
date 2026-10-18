@@ -127,6 +127,19 @@ class YtDlpDownloader:
             combined = self._combined_total(info)
             if combined:
                 self._total = combined
+            else:
+                # No per-track breakdown available: fall back to the current
+                # track's own total on top of what earlier tracks banked, and
+                # never let the reported size shrink.
+                track_total = (
+                    status.get("total_bytes")
+                    or status.get("total_bytes_estimate")
+                    or 0
+                )
+                if track_total:
+                    self._total = max(
+                        self._total, self._base_completed + int(track_total)
+                    )
             downloaded = int(status.get("downloaded_bytes") or 0)
             self._completed = self._base_completed + downloaded
             self._speed = float(status.get("speed") or 0.0)

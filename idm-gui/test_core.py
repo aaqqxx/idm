@@ -1301,6 +1301,29 @@ def test_merged_track_progress() -> None:
           phases[0] == "\u4e0b\u8f7d\u4e2d" and phases[-1] == "\u5408\u5e76\u97f3\u89c6\u9891\u4e2d",
           f"phases={phases}")
 
+    # Regression: when yt-dlp reports no per-track filesize (only total_bytes),
+    # the size and percent must still show -- an earlier change reported an
+    # empty size (0 total) and 0% forever in exactly this case.
+    fb = []
+    eng2 = YtDlpDownloader(
+        "https://www.youtube.com/watch?v=x",
+        os.path.join(tempfile.mkdtemp(), "v.mp4"),
+        DownloadOptions(),
+        on_progress=lambda p: fb.append((p.completed, p.total)),
+    )
+    eng2._hook({"status": "downloading", "downloaded_bytes": 30 * 1024 * 1024,
+                "info_dict": {}, "total_bytes": VIDEO, "speed": 556 * 1024,
+                "filename": "v.137.mp4"})
+    eng2._hook({"status": "finished", "downloaded_bytes": VIDEO,
+                "info_dict": {}, "filename": "v.137.mp4"})
+    eng2._hook({"status": "downloading", "downloaded_bytes": 5 * 1024 * 1024,
+                "info_dict": {}, "total_bytes": AUDIO, "speed": 556 * 1024,
+                "filename": "v.140.m4a"})
+    check("size shows without track sizes",
+          all(t > 0 for _, t in fb), f"totals={fb}")
+    check("percent shows without track sizes",
+          all(c > 0 for c, _ in fb), f"completions={fb}")
+
 
 def main() -> int:
     print("IDM-GUI headless checks")
