@@ -36,14 +36,20 @@ class FTPFile(ftplib.FTP):
     def transfer_at(self, path: str, offset: int, callback) -> None:
         """Stream ``path`` starting at ``offset`` through ``callback``.
 
-        ``REST`` is issued before ``RETR``; the offset applies to the next
-        transfer only. Binary mode is asserted first because ASCII mode would
-        corrupt binary payloads and silently shift byte offsets.
+        Binary mode is asserted first because ASCII mode would corrupt binary
+        payloads and silently shift byte offsets, which breaks segmented writes.
+
+        The restart offset is handed to ``transfercmd`` rather than sent by
+        hand: ftplib issues PASV, opens the data connection, then REST, then
+        RETR. Sending REST earlier would put the commands in the wrong order.
         """
         self.voidcmd("TYPE I")
-        if offset > 0:
-            self.sendcmd(f"REST {offset}")
-        retr = self.transfercmd(f"RETR {path}")
+        # transfercmd returns the bare data socket; wrap it so the payload can
+        # be read incrementally instead of buffering the whole file.
+        raw = self.transfercmd(
+            f"RETR {path}", rest=str(offset) if offset > 0 else None
+        )
+        retr = raw.makefile("rb")
         try:
             while True:
                 chunk = retr.read(64 * 1024)
@@ -51,7 +57,16 @@ class FTPFile(ftplib.FTP):
                     break
                 callback(chunk)
         finally:
-            retr.close()
+            # Closing a half-drained data stream can raise on Windows; swallow
+            # it so a Cancelled raised by the callback is not masked.
+            try:
+                retr.close()
+            except OSError:
+                pass
+            try:
+                raw.close()
+            except OSError:
+                pass
         self.voidresp()  # 226 transfer complete
 
 
@@ -146,10 +161,18 @@ class FTPDownloader:
         with self._lock:
             return sum(s.length for s in self._spans)
 
-    def _claim(self) -> Optional[Span]:
+    def _claim(self, worker_id: int) -> Optional[Span]:
+        """Take the largest unowned incomplete span, splitting it when oversized.
+
+        The span is marked as owned before it is returned: without that, two
+        workers can stream the same range and both write to it, which inflates
+        the output and corrupts it.
+        """
         while True:
             with self._lock:
-                candidates = [s for s in self._spans if not s.complete]
+                candidates = [
+                    s for s in self._spans if not s.complete and not s.owner
+                ]
                 if not candidates:
                     return None
                 span = max(candidates, key=lambda s: s.remaining)
@@ -159,7 +182,13 @@ class FTPDownloader:
                     span.end = span.start + span.done + half - 1
                     self._spans.append(tail)
                     continue
+                span.owner = worker_id
                 return span
+
+    def _release(self, span: Span) -> None:
+        """Give a span back so another worker can retry it."""
+        with self._lock:
+            span.owner = 0
 
     def _fetch_span(self, span: Span) -> None:
         """Download one span, opening a fresh session for each attempt.
@@ -198,6 +227,9 @@ class FTPDownloader:
 
                 remaining = span.end - start + 1
                 ftp.transfer_at(self.pool.path, start, on_chunk)
+                # A cancel that raced the final chunk must still take effect.
+                if self.should_cancel():
+                    raise Cancelled()
                 if span.complete:
                     with self._lock:
                         if span in self._spans:
@@ -206,7 +238,8 @@ class FTPDownloader:
                 raise DownloadError("数据不完整")
             except Cancelled:
                 raise
-            except (ftplib.all_errors, OSError, DownloadError) as exc:
+            # ftplib.all_errors already covers OSError and EOFError.
+            except (*ftplib.all_errors, DownloadError) as exc:
                 last_error = str(exc)
                 backoff = min(0.25 * (2 ** attempt), 3.0)
                 time.sleep(backoff * (0.7 + random.random() * 0.6))
@@ -255,35 +288,55 @@ class FTPDownloader:
         self._handle.truncate(size)
 
         threads: list[threading.Thread] = []
+        stop = threading.Event()
 
-        def worker() -> None:
-            while True:
+        def worker(worker_id: int) -> None:
+            while not stop.is_set():
                 with self._lock:
                     if self._error:
                         return
-                span = self._claim()
+                span = self._claim(worker_id)
                 if span is None:
                     return
                 try:
                     self._fetch_span(span)
                 except Cancelled:
+                    # Stop every worker: one cancelled transfer means the whole
+                    # task was cancelled.
+                    stop.set()
                     return
                 except Exception as exc:  # noqa: BLE001
                     with self._lock:
                         if self._error is None:
                             self._error = str(exc)
                     return
+                finally:
+                    # Release the span so a failed one can be retried by
+                    # another worker.
+                    self._release(span)
 
-        for _ in range(min(self.opts.max_connections, max(1, count))):
-            thread = threading.Thread(target=worker, daemon=True)
+        for index in range(min(self.opts.max_connections, max(1, count))):
+            thread = threading.Thread(target=worker, args=(index + 1,), daemon=True)
             thread.start()
             threads.append(thread)
 
         while any(t.is_alive() for t in threads):
-            time.sleep(0.4)
+            time.sleep(0.1)
             self._emit()
         for thread in threads:
             thread.join(timeout=5)
+
+        if self.should_cancel():
+            # A cancelled transfer must not publish a partial file.
+            try:
+                self._handle.close()
+            except Exception:
+                pass
+            try:
+                os.remove(work_path)
+            except OSError:
+                pass
+            raise Cancelled()
 
         if self._error:
             try:

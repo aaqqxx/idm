@@ -334,6 +334,164 @@ def test_manager_persistence() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+
+class SlowRangeHandler(http.server.BaseHTTPRequestHandler):
+    """Same as RangeHandler but paces the body so a cancel can land."""
+
+    payload = b""
+    chunk = 32 * 1024
+    delay = 0.05
+
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.payload)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def do_GET(self):  # noqa: N802
+        rng = self.headers.get("Range", "")
+        if rng.startswith("bytes="):
+            spec = rng[6:]
+            start_s, _, end_s = spec.partition("-")
+            start = int(start_s)
+            end = int(end_s) if end_s else len(self.payload) - 1
+            end = min(end, len(self.payload) - 1)
+            chunk = self.payload[start : end + 1]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(self.payload)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            sent = 0
+            while sent < len(chunk):
+                piece = chunk[sent : sent + self.chunk]
+                try:
+                    self.wfile.write(piece)
+                    self.wfile.flush()
+                except OSError:
+                    return
+                sent += len(piece)
+                time.sleep(self.delay)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.payload)))
+        self.end_headers()
+        self.wfile.write(self.payload)
+
+
+def test_http_cancellation() -> None:
+    print("\n[7] HTTP cancellation leaves no published file")
+    payload = bytes(range(256)) * 65536  # 16 MiB
+    SlowRangeHandler.payload = payload
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowRangeHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/file.bin"
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.http_engine import HttpDownloader
+
+        dest = os.path.join(workdir, "file.bin")
+        cancelled = threading.Event()
+
+        def canceller() -> None:
+            time.sleep(0.3)
+            cancelled.set()
+
+        threading.Thread(target=canceller, daemon=True).start()
+        engine = HttpDownloader(
+            url, dest,
+            DownloadOptions(max_connections=4, hard_cap=8,
+                            min_chunk_size=256 * 1024,
+                            min_work_unit=256 * 1024,
+                            enable_resume=False),
+            should_cancel=cancelled.is_set,
+        )
+        raised = False
+        try:
+            engine.run()
+        except Exception:
+            raised = True
+        check("cancellation aborts the transfer", raised, "transfer completed")
+        check("no file published", not os.path.exists(dest), "file exists")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_http_many_spans_integrity() -> None:
+    print("\n[8] HTTP integrity with many concurrent spans")
+    # A payload whose bytes differ per offset makes any overlap or gap
+    # visible in the output, and the size check catches double writes.
+    payload = bytes((i * 7 + 13) % 251 for i in range(3 * 1024 * 1024))
+    server, url = start_server(payload)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.http_engine import HttpDownloader
+
+        dest = os.path.join(workdir, "file.bin")
+        engine = HttpDownloader(
+            url, dest,
+            DownloadOptions(max_connections=12, hard_cap=16,
+                            min_chunk_size=16 * 1024,
+                            min_work_unit=16 * 1024,
+                            enable_resume=False),
+        )
+        engine.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("size exact", len(got) == len(payload),
+              f"len={len(got)} want={len(payload)}")
+        check("bytes identical", got == payload, "content mismatch")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+
+def test_http_high_concurrency() -> None:
+    """Many workers over a payload that is split aggressively.
+
+    Two workers claiming the same span would both write to it and inflate the
+    output, so the size and the bytes are both checked.
+    """
+    print("\n[7] segmented HTTP under high concurrency")
+    payload = bytes(range(256)) * 32768  # 8 MiB of non-uniform data
+    server, url = start_server(payload)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        dest = os.path.join(workdir, "file.bin")
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        task = manager.add(url, workdir, DownloadOptions(
+            max_connections=12, hard_cap=16,
+            min_chunk_size=32 * 1024, min_work_unit=32 * 1024,
+            enable_resume=False,
+        ))
+        manager.resume(task.task_id)
+
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            tasks = manager.tasks()
+            if tasks and tasks[0].state in (TaskState.COMPLETED, TaskState.FAILED):
+                break
+            time.sleep(0.2)
+
+        tasks = manager.tasks()
+        check("completes", tasks[0].state == TaskState.COMPLETED,
+              f"state={tasks[0].state} error={tasks[0].error}")
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("no size inflation", len(got) == len(payload),
+              f"len={len(got)} want={len(payload)}")
+        check("bytes identical", got == payload, "content mismatch")
+        manager.shutdown()
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -342,6 +500,9 @@ def main() -> int:
     test_dash_parser()
     test_http_transfer()
     test_hls_download()
+    test_http_cancellation()
+    test_http_many_spans_integrity()
+    test_http_high_concurrency()
     test_manager_persistence()
 
     print("\n" + "=" * 52)

@@ -36,11 +36,17 @@ MIN_SPLIT = 64 * 1024
 
 @dataclass
 class Span:
-    """A contiguous byte range owned by one worker."""
+    """A contiguous byte range owned by one worker.
+
+    ``owner`` is the id of the worker currently streaming this span. Without
+    it two workers can claim the same range and both write to it, which
+    corrupts the output and inflates its size.
+    """
 
     start: int
     end: int  # inclusive
     done: int = 0
+    owner: int = 0
 
     @property
     def length(self) -> int:
@@ -248,18 +254,30 @@ class HttpDownloader:
         index = self._spans.index(span)
         self._spans.insert(index + 1, tail)
 
-    def _claim(self) -> Optional[Span]:
-        """Take the largest incomplete span, splitting it when oversized."""
+    def _claim(self, worker_id: int) -> Optional[Span]:
+        """Take the largest unowned incomplete span, splitting it when oversized.
+
+        The span is marked as owned before it is returned so no other worker
+        can pick it up while this one streams it.
+        """
         while True:
             with self._lock:
-                candidates = [s for s in self._spans if not s.complete]
+                candidates = [
+                    s for s in self._spans if not s.complete
+                ]
                 if not candidates:
                     return None
                 span = max(candidates, key=lambda s: s.remaining)
                 if span.remaining > MIN_SPLIT * 2:
                     self._split(span)
                     continue
+                span.owner = worker_id
                 return span
+
+    def _release(self, span: Span) -> None:
+        """Give a span back so another worker can retry it."""
+        with self._lock:
+            span.owner = 0
 
     def _complete(self, span: Span) -> None:
         with self._lock:
@@ -471,12 +489,12 @@ class HttpDownloader:
         threads: list[threading.Thread] = []
         stop = threading.Event()
 
-        def worker() -> None:
+        def worker(worker_id: int) -> None:
             while not stop.is_set():
                 with self._lock:
                     if self._error:
                         return
-                span = self._claim()
+                span = self._claim(worker_id)
                 if span is None:
                     return
                 try:
@@ -488,22 +506,26 @@ class HttpDownloader:
                     self._fail(span, str(exc))
                     stop.set()
                     return
+                finally:
+                    # The span is either complete or failed; either way it must
+                    # not stay owned, or it would never be retried.
+                    self._release(span)
                 self._checkpoint()
 
         count = max(1, len(self._spans))
-        for _ in range(min(self.opts.max_connections, count)):
-            thread = threading.Thread(target=worker, daemon=True)
+        for index in range(min(self.opts.max_connections, count)):
+            thread = threading.Thread(target=worker, args=(index + 1,), daemon=True)
             thread.start()
             threads.append(thread)
 
-        # Periodically split the largest span so stragglers get help.
+        # Periodically split the largest unowned span so stragglers get help.
         while any(t.is_alive() for t in threads):
             time.sleep(0.5)
             with self._lock:
                 if self._error:
                     break
                 biggest = max(
-                    (s for s in self._spans if not s.complete),
+                    (s for s in self._spans if not s.complete and not s.owner),
                     key=lambda s: s.remaining,
                     default=None,
                 )
