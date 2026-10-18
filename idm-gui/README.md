@@ -29,11 +29,31 @@ Requires Python 3.10+.
 pip install -r requirements.txt
 ```
 
+### Windows note
+
+PyQt6 needs the Microsoft Visual C++ runtime and the WinRT API-set DLLs
+(`api-ms-win-core-winrt-l1-1-0.dll`). If `import PyQt6.QtWidgets` fails with
+"DLL load failed", install the **Microsoft Visual C++ Redistributable
+2015-2022 (x64)** from Microsoft, or use PyQt5 instead.
+
 ## Run
 
 ```bash
 python idm_gui.py
 ```
+
+## Verify without the GUI
+
+The engines are Qt-free, so they can be checked headlessly — real transfers
+against a local HTTP server, no network needed:
+
+```bash
+python test_core.py
+```
+
+This covers formatting, filename derivation, HLS and DASH parsing, a real 2 MiB
+segmented HTTP download verified byte-for-byte, an end-to-end HLS stream
+assembly, and task persistence.
 
 ## Features
 

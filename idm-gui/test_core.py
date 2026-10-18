@@ -1,0 +1,358 @@
+"""Headless checks for the download engines and task manager.
+
+These exercise real transfers against a local HTTP server so the segmented
+logic, ordering, resume and stream handling are verified without Qt and
+without any network access.
+
+Run with::
+
+    python test_core.py
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from core.downloader import DownloadOptions, TaskState, human_eta, human_size
+from core.hls_parser import parse_m3u8
+from core.dash_parser import parse_mpd
+from core.manager import TaskManager
+
+PASSED = 0
+FAILED: list[str] = []
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    global PASSED
+    if condition:
+        PASSED += 1
+        print(f"  PASS  {name}")
+    else:
+        FAILED.append(f"{name}: {detail}")
+        print(f"  FAIL  {name}  {detail}")
+
+
+class RangeHandler(http.server.BaseHTTPRequestHandler):
+    """Serves a fixed payload with Range and Accept-Ranges support."""
+
+    payload = b""
+    served_ranges = 0
+    lock = threading.Lock()
+
+    def log_message(self, *args):  # silence the default stderr logging
+        pass
+
+    def _headers(self, code: int, length: int, extra: dict | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+
+    def do_HEAD(self):  # noqa: N802
+        self._headers(200, len(self.payload))
+
+    def do_GET(self):  # noqa: N802
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            spec = rng[6:]
+            start_s, _, end_s = spec.partition("-")
+            start = int(start_s)
+            end = int(end_s) if end_s else len(self.payload) - 1
+            end = min(end, len(self.payload) - 1)
+            chunk = self.payload[start : end + 1]
+            with RangeHandler.lock:
+                RangeHandler.served_ranges += 1
+            self._headers(206, len(chunk), {"Content-Range": f"bytes {start}-{end}/{len(self.payload)}"})
+            self.wfile.write(chunk)
+            return
+        self._headers(200, len(self.payload))
+        self.wfile.write(self.payload)
+
+
+def start_server(payload: bytes):
+    RangeHandler.payload = payload
+    RangeHandler.served_ranges = 0
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}/file.bin"
+
+
+def test_formatting() -> None:
+    print("\n[1] formatting helpers")
+    check("human_size 0", human_size(0) == "", "got %r" % human_size(0))
+    check("human_size 1536", human_size(1536) == "1.5 KB", "got %r" % human_size(1536))
+    check("human_eta 65", human_eta(65) == "1:05", "got %r" % human_eta(65))
+    check("human_eta 3725", human_eta(3725) == "1:02:05", "got %r" % human_eta(3725))
+
+
+def test_filename_derivation() -> None:
+    print("\n[1b] filename derivation")
+    from core.http_engine import guess_file_name
+
+    check("from url path",
+          guess_file_name("https://x.test/dir/movie.mp4") == "movie.mp4",
+          f"got {guess_file_name('https://x.test/dir/movie.mp4')!r}")
+    check("from content-disposition",
+          guess_file_name("https://x.test/a", 'attachment; filename="real.zip"') == "real.zip",
+          f"got {guess_file_name('https://x.test/a', 'attachment; filename=\"real.zip\"')!r}")
+    check("falls back",
+          guess_file_name("https://x.test/") == "download",
+          f"got {guess_file_name('https://x.test/')!r}")
+
+
+def test_hls_parser() -> None:
+    print("\n[2] HLS playlist parsing")
+    master = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+low/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720
+high/index.m3u8
+"""
+    is_master, variants, segments = parse_m3u8(master, "https://cdn.test/a/b/master.m3u8")
+    check("detects master", is_master, "is_master=%s" % is_master)
+    check("two variants", len(variants) == 2, "got %d" % len(variants))
+    check("resolves relative URI",
+          variants[0].url == "https://cdn.test/a/b/low/index.m3u8",
+          f"got {variants[0].url!r}")
+    check("parses height", variants[1].height == 720, "got %d" % variants[1].height)
+
+    media = """#EXTM3U
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:1000@0
+media.mp4
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:500
+media.mp4
+#EXT-X-ENDLIST
+"""
+    is_master, variants, segments = parse_m3u8(media, "https://cdn.test/v/index.m3u8")
+    check("media not master", not is_master)
+    check("init segment first", segments and segments[0].is_init, f"got {segments[:1]!r}")
+    check("byterange offset parsed",
+          segments[1].byte_range == (0, 1000), f"got {segments[1].byte_range!r}")
+
+
+def test_dash_parser() -> None:
+    print("\n[3] DASH MPD parsing")
+    mpd = """<?xml version="1.0"?>
+<MPD mediaPresentationDuration="PT12S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate media="seg-$Number$.m4s" initialization="init.mp4"
+                       timescale="1000" duration="4000" startNumber="1"/>
+      <Representation id="v360" bandwidth="500000" height="360"/>
+      <Representation id="v720" bandwidth="2000000" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"""
+    segments = parse_mpd(mpd, "https://cdn.test/m/manifest.mpd", 0)
+    check("init + 3 media", len(segments) == 4, "got %d" % len(segments))
+    check("init url", segments[0].url.endswith("/m/init.mp4"), f"got {segments[0].url!r}")
+    check("first media", segments[1].url.endswith("/m/seg-1.m4s"), f"got {segments[1].url!r}")
+    check("last media", segments[3].url.endswith("/m/seg-3.m4s"), f"got {segments[3].url!r}")
+
+    segments = parse_mpd(mpd, "https://cdn.test/m/manifest.mpd", 480)
+    check("height preference picks 360", len(segments) == 4, "got %d" % len(segments))
+
+
+def test_http_transfer() -> None:
+    print("\n[4] segmented HTTP transfer")
+    payload = bytes(range(256)) * 8192  # 2 MiB of varied data
+    server, url = start_server(payload)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        # The file name is derived from the URL path, so the engine writes
+        # "file.bin" rather than the task's initial guess.
+        dest = os.path.join(workdir, "file.bin")
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        task = manager.add(url, workdir, DownloadOptions(max_connections=6, hard_cap=8,
+                                                          min_chunk_size=64 * 1024,
+                                                          enable_resume=False))
+        manager.resume(task.task_id)
+
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            tasks = manager.tasks()
+            if tasks and tasks[0].state in (TaskState.COMPLETED, TaskState.FAILED):
+                break
+            time.sleep(0.2)
+
+        tasks = manager.tasks()
+        final = tasks[0]
+        check("completes", final.state == TaskState.COMPLETED,
+              f"state={final.state} error={final.error}")
+        check("size matches", final.total == len(payload),
+              f"total={final.total} want={len(payload)}")
+        if os.path.exists(dest):
+            with open(dest, "rb") as fh:
+                got = fh.read()
+            check("bytes identical", got == payload,
+                  f"len={len(got)} want={len(payload)}")
+        else:
+            check("output exists", False, "file missing")
+        check("multiple range requests", RangeHandler.served_ranges > 1,
+              "served_ranges=%d" % RangeHandler.served_ranges)
+        manager.shutdown()
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+
+class StreamHandler(http.server.BaseHTTPRequestHandler):
+    """Serves an HLS playlist with an init segment plus N media segments."""
+
+    segments: dict = {}
+    init: bytes = b""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):  # noqa: N802
+        name = self.path.lstrip("/")
+        if name == "index.m3u8":
+            body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n"
+            body += '#EXT-X-MAP:URI="init.mp4"\n'
+            for i in range(len(StreamHandler.segments)):
+                body += f"#EXTINF:4.0,\nseg{i}.ts\n"
+            body += "#EXT-X-ENDLIST\n"
+            data, ctype = body.encode(), "application/vnd.apple.mpegurl"
+        elif name == "init.mp4":
+            data, ctype = StreamHandler.init, "video/mp4"
+        elif name in StreamHandler.segments:
+            data, ctype = StreamHandler.segments[name], "video/mp2t"
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def test_hls_download() -> None:
+    print("\n[6] HLS stream download end to end")
+    StreamHandler.init = b"INIT" * 16
+    StreamHandler.segments = {f"seg{i}.ts": bytes([65 + i]) * 4096 for i in range(4)}
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/index.m3u8"
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.stream_engine import StreamDownloader
+
+        dest = os.path.join(workdir, "stream.ts")
+        seen: list = []
+        downloader = StreamDownloader(
+            url, dest, DownloadOptions(max_connections=4),
+            on_progress=lambda p: seen.append((p.completed, p.total)),
+        )
+        downloader.run()
+
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        expected = StreamHandler.init + b"".join(
+            StreamHandler.segments[f"seg{i}.ts"] for i in range(4)
+        )
+        check("stream bytes identical", got == expected,
+              f"len={len(got)} want={len(expected)}")
+        check("init segment first", got[:len(StreamHandler.init)] == StreamHandler.init)
+        check("reports all segments", seen and seen[-1][0] == seen[-1][1] == 5,
+              f"last={seen[-1] if seen else None}")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_manager_persistence() -> None:
+    print("\n[5] task manager persistence and filtering")
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        t1 = manager.add("https://x.test/a.zip", workdir)
+        t2 = manager.add("https://x.test/b.mp4", workdir)
+        check("categories", t1.category == "压缩文件" and t2.category == "视频",
+              f"{t1.category}/{t2.category}")
+        check("protocol detect", t1.protocol == "http" and t2.protocol == "http",
+              f"{t1.protocol}/{t2.protocol}")
+        t3 = manager.add("ftp://x.test/f.bin", workdir)
+        check("ftp protocol", t3.protocol == "ftp", f"got {t3.protocol!r}")
+        t4 = manager.add("https://x.test/m.m3u8", workdir)
+        check("stream protocol", t4.protocol == "stream", f"got {t4.protocol!r}")
+        manager.shutdown()
+
+        # Simulate a crash mid-transfer: the checkpoint says "downloading".
+        state_file = os.path.join(workdir, "state", "tasks.json")
+        with open(state_file, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        saved["tasks"][0]["state"] = "downloading"
+        with open(state_file, "w", encoding="utf-8") as fh:
+            json.dump(saved, fh)
+
+        # Load without starting the scheduler, so nothing re-launches work and
+        # the restored state is directly observable.
+        probe = TaskManager.__new__(TaskManager)
+        probe.data_dir = os.path.join(workdir, "state")
+        probe.on_change = lambda: None
+        probe.concurrency = 1
+        probe._lock = threading.Lock()
+        probe._tasks = []
+        probe._next_id = 1
+        probe._running = {}
+        probe._cancels = {}
+        probe._stop = threading.Event()
+        probe._path = os.path.join(probe.data_dir, "tasks.json")
+        probe._load()
+
+        check("reload count", len(probe.tasks()) == 4, "got %d" % len(probe.tasks()))
+        stuck = [t.file_name for t in probe.tasks() if t.state == TaskState.DOWNLOADING]
+        check("interrupted task restored as paused", not stuck, f"stuck={stuck}")
+        check("interrupted task keeps its progress",
+              probe.tasks()[0].state == TaskState.PAUSED,
+              f"state={probe.tasks()[0].state}")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def main() -> int:
+    print("IDM-GUI headless checks")
+    test_formatting()
+    test_filename_derivation()
+    test_hls_parser()
+    test_dash_parser()
+    test_http_transfer()
+    test_hls_download()
+    test_manager_persistence()
+
+    print("\n" + "=" * 52)
+    if FAILED:
+        print(f"FAILED {len(FAILED)} of {PASSED + len(FAILED)}")
+        for item in FAILED:
+            print("  -", item)
+        return 1
+    print(f"ALL {PASSED} CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

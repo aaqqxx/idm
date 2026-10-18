@@ -235,15 +235,18 @@ class HttpDownloader:
     # -- span management ------------------------------------------------------
 
     def _split(self, span: Span) -> None:
-        """Halve a large span so idle capacity can pick up the second half."""
+        """Halve a large span so idle capacity can pick up the second half.
+
+        The caller must already hold ``self._lock``; taking it again here would
+        deadlock, because ``threading.Lock`` is not reentrant.
+        """
         if span.remaining < MIN_SPLIT * 2:
             return
         half = span.remaining // 2
         tail = Span(span.start + span.done + half, span.end)
         span.end = span.start + span.done + half - 1
-        with self._lock:
-            index = self._spans.index(span)
-            self._spans.insert(index + 1, tail)
+        index = self._spans.index(span)
+        self._spans.insert(index + 1, tail)
 
     def _claim(self) -> Optional[Span]:
         """Take the largest incomplete span, splitting it when oversized."""
@@ -325,7 +328,8 @@ class HttpDownloader:
                 # capacity; splitting lets another worker take half of it.
                 if attempt >= 2 and span.remaining > MIN_SPLIT * 2:
                     with self._lock:
-                        self._split(span)
+                        if span in self._spans:
+                            self._split(span)
                     return
                 backoff = min(0.25 * (2 ** attempt), 3.0)
                 # Jitter avoids every worker retrying in lockstep.

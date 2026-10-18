@@ -10,50 +10,70 @@ from .downloader import DownloadError
 from .stream_models import StreamSegment, iso_duration
 
 
+def _localname(tag: str) -> str:
+    """Strip any XML namespace from a tag.
+
+    MPDs in the wild are inconsistent: some declare the MPEG-DASH namespace,
+    many do not. Matching on the local name handles both.
+    """
+    return tag.rsplit("}", 1)[-1]
+
+
+def _iter(node, name: str):
+    """Yield every descendant whose local tag name matches ``name``."""
+    for child in node.iter():
+        if _localname(child.tag) == name:
+            yield child
+
+
+def _child(node, name: str):
+    """Return the first direct child whose local tag name matches ``name``."""
+    for child in node:
+        if _localname(child.tag) == name:
+            return child
+    return None
+
+
 def parse_mpd(text: str, base_url: str, prefer_height: int) -> list[StreamSegment]:
     """Extract the media segments of the best video representation in an MPD."""
     try:
         root = ET.fromstring(text)
     except ET.ParseError as exc:
-        raise DownloadError(f"DASH 清单解析失败: {exc}") from exc
-
-    ns = {"m": "urn:mpeg:dash:schema:mpd:2011"}
-
-    def find(node, tag):
-        return node.findall(f".//m:{tag}", ns) or node.findall(f".//{tag}")
+        raise DownloadError(f"DASH manifest parse failed: {exc}") from exc
 
     duration = iso_duration(root.get("mediaPresentationDuration", ""))
     if duration <= 0:
-        periods = find(root, "Period")
-        if periods:
-            duration = iso_duration(periods[0].get("duration", ""))
+        for period in _iter(root, "Period"):
+            duration = iso_duration(period.get("duration", ""))
+            break
 
     best = None
     best_key = (-1, -1)
-    for representation in find(root, "Representation"):
+    for representation in _iter(root, "Representation"):
         height = int(representation.get("height", 0) or 0)
         if prefer_height > 0 and height > prefer_height:
             continue
         bandwidth = int(representation.get("bandwidth", 0) or 0)
-        template = representation.find("m:SegmentTemplate", ns)
+
+        # A SegmentTemplate may sit on the Representation or be inherited from
+        # an ancestor AdaptationSet.
+        template = _child(representation, "SegmentTemplate")
         if template is None:
-            for adaptation in find(root, "AdaptationSet"):
+            for adaptation in _iter(root, "AdaptationSet"):
                 if representation in list(adaptation):
-                    template = adaptation.find("m:SegmentTemplate", ns)
+                    template = _child(adaptation, "SegmentTemplate")
                     break
         if template is None:
             continue
+
         if (height, bandwidth) > best_key:
-            base = representation.find("m:BaseURL", ns)
+            base = _child(representation, "BaseURL")
+            base_text = (base.text or "").strip() if base is not None else ""
             best_key = (height, bandwidth)
-            best = (
-                template,
-                base.text if base is not None and base.text else "",
-                representation.get("id", ""),
-            )
+            best = (template, base_text, representation.get("id", ""))
 
     if best is None:
-        raise DownloadError("DASH 清单中没有可用的视频轨道")
+        raise DownloadError("DASH manifest has no usable video track")
 
     template, base_text, rid = best
     media = template.get("media", "")
@@ -61,7 +81,7 @@ def parse_mpd(text: str, base_url: str, prefer_height: int) -> list[StreamSegmen
     timescale = int(template.get("timescale", "1") or 1)
     seg_duration = int(template.get("duration", "0") or 0)
     start_number = int(template.get("startNumber", "1") or 1)
-    timeline = template.find("m:SegmentTimeline", ns)
+    timeline = _child(template, "SegmentTimeline")
 
     root_base = base_text or base_url
     segments: list[StreamSegment] = []
@@ -86,13 +106,14 @@ def parse_mpd(text: str, base_url: str, prefer_height: int) -> list[StreamSegmen
     if timeline is not None:
         current_time = 0
         number = start_number
-        for entry in timeline.findall("m:S", ns):
+        for entry in _iter(timeline, "S"):
             t = int(entry.get("t", current_time) or current_time)
             if t:
                 current_time = t
             d = int(entry.get("d", seg_duration) or seg_duration)
             repeat = int(entry.get("r", 0) or 0)
             if repeat < 0 and duration > 0 and d > 0:
+                # A negative r means "repeat until the period ends".
                 repeat = int((duration - current_time / timescale) / (d / timescale))
             for _ in range(max(1, repeat + 1)):
                 segments.append(
@@ -114,6 +135,6 @@ def parse_mpd(text: str, base_url: str, prefer_height: int) -> list[StreamSegmen
                 )
             )
     else:
-        raise DownloadError("DASH 清单缺少可用的分段信息")
+        raise DownloadError("DASH manifest has no usable segment information")
 
     return segments

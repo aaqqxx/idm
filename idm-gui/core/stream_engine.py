@@ -190,10 +190,12 @@ class StreamDownloader:
                 if chunk is None:
                     raise DownloadError(f"分段 {index} 缺失")
                 out.write(chunk)
+            # fsync needs a writable descriptor; Windows rejects it on a
+            # read-only handle, so sync here rather than reopening.
+            out.flush()
+            os.fsync(out.fileno())
 
         self.total_bytes = sum(len(c) for c in self._staged.values())
-        with open(work_path, "rb") as fh:
-            os.fsync(fh.fileno())
         os.replace(work_path, self.dest_path)
 
         self.on_progress(

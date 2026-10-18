@@ -63,9 +63,17 @@ class TaskManager:
             return
         for entry in data.get("tasks", []):
             try:
-                self._tasks.append(Task.from_dict(entry))
+                task = Task.from_dict(entry)
             except Exception:
                 continue
+            # A task persisted as "downloading" had no worker attached when the
+            # process ended. Restoring it as-is would leave it permanently
+            # stuck with nothing progressing it, so surface it as paused and
+            # let the user resume it (the checkpoint allows continuing).
+            if task.state == TaskState.DOWNLOADING:
+                task.state = TaskState.PAUSED
+                task.speed = 0.0
+            self._tasks.append(task)
         self._next_id = max((t.task_id for t in self._tasks), default=0) + 1
 
     def _save(self) -> None:
@@ -282,4 +290,6 @@ class TaskManager:
         for event in list(self._cancels.values()):
             event.set()
         for thread in list(self._running.values()):
-            thread.join(timeout=2)
+            # A thread that was recorded but never started cannot be joined.
+            if thread.is_alive():
+                thread.join(timeout=2)
