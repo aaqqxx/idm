@@ -78,8 +78,24 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         check("NewTaskDialog", False, str(exc))
     try:
-        OptionsDialog(DownloadOptions())
+        dialog = OptionsDialog(DownloadOptions(), None, 6, False, 5)
         check("OptionsDialog", True)
+        check("options dialog keeps concurrency", dialog.max_tasks.value() == 6,
+              f"value={dialog.max_tasks.value()}")
+        check("options dialog shows retry switch",
+              dialog.auto_retry.isChecked() is False,
+              "checkbox ignored the setting")
+        check("retry count disabled when off",
+              dialog.auto_retry_count.isEnabled() is False,
+              "spin stays enabled while retry is off")
+        options = DownloadOptions()
+        check("apply_to returns the concurrency", dialog.apply_to(options) == 6,
+              "concurrency not returned")
+        check("retry settings round-trip", dialog.retry_settings() == (False, 5),
+              f"got {dialog.retry_settings()}")
+        dialog.auto_retry.setChecked(True)
+        check("retry count re-enabled", dialog.auto_retry_count.isEnabled() is True,
+              "spin stays disabled")
     except Exception as exc:  # noqa: BLE001
         check("OptionsDialog", False, str(exc))
     try:
@@ -105,6 +121,56 @@ def main() -> int:
     w._refresh()
     check("video filter narrows", w.table.rowCount() == 1,
           f"rows={w.table.rowCount()}")
+
+    print("\n[6] repaint reuses rows and keeps the selection")
+    bar_before = w.table.cellWidget(0, 5)
+    w.table.selectRow(0)
+    w._refresh()
+    w._refresh()
+    check("progress bar reused", w.table.cellWidget(0, 5) is bar_before,
+          "widget was recreated")
+    check("selection kept", w.table.currentRow() == 0,
+          f"row={w.table.currentRow()}")
+    w._current_filter = "\u5168\u90e8\u4efb\u52a1"
+    w._refresh()
+    check("rows restored on filter change", w.table.rowCount() == 3,
+          f"rows={w.table.rowCount()}")
+    check("each row has a progress bar",
+          all(w.table.cellWidget(r, 5) is not None for r in range(3)),
+          "missing progress bar")
+
+    print("\n[7] diagnostics are reachable from the window")
+    check("manager log path is defined", w.manager.log.path.endswith("idm-gui.log"),
+          f"path={w.manager.log.path}")
+    help_menu = [a for a in w.menuBar().actions() if a.text().startswith("帮助")][0].menu()
+    labels = [a.text() for a in help_menu.actions()]
+    check("help menu offers the log", "打开日志文件" in labels, f"labels={labels}")
+
+    print("\n[8] clipboard watcher only offers real downloads")
+    detect = idm_gui.looks_like_download_url
+    check("file link detected",
+          bool(detect("https://x.test/a/setup.exe")), "missed .exe")
+    check("stream manifest detected",
+          bool(detect("https://x.test/live/index.m3u8")), "missed playlist")
+    check("video page detected",
+          bool(detect("https://www.youtube.com/watch?v=abc")), "missed video page")
+    check("plain article ignored",
+          detect("https://news.test/2026/11/story.html") == "", "offered a web page")
+    check("text with spaces ignored",
+          detect("look at https://x.test/a.zip") == "", "accepted prose")
+    check("non-http scheme ignored", detect("magnet:?xt=urn:btih:abc") == "",
+          "accepted a magnet link")
+    check("watcher defaults to off", w.settings.watch_clipboard is False,
+          "watcher is on by default")
+    check("view menu exposes the switch",
+          any(a.text() == "监听剪贴板" and a.isCheckable()
+              for a in [x for x in w.menuBar().actions()
+                        if x.text().startswith("查看")][0].menu().actions()),
+          "no clipboard switch in the view menu")
+    clip_dialog = OptionsDialog(DownloadOptions(), None, 4, True, 3, True)
+    check("options dialog shows the switch",
+          clip_dialog.clipboard_value() is True, "checkbox ignored the setting")
+
     w.manager.shutdown()
     w.close()
 

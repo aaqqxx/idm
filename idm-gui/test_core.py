@@ -14,6 +14,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -235,14 +236,14 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
             body += '#EXT-X-MAP:URI="init.mp4"\n'
             # Emit each segment by its real key so the playlist and the served
             # files never drift apart.
-            for seg_name in StreamHandler.segments:
+            for seg_name in self.segments:
                 body += f"#EXTINF:4.0,\n{seg_name}\n"
             body += "#EXT-X-ENDLIST\n"
             data, ctype = body.encode(), "application/vnd.apple.mpegurl"
         elif name == "init.mp4":
-            data, ctype = StreamHandler.init, "video/mp4"
-        elif name in StreamHandler.segments:
-            data, ctype = StreamHandler.segments[name], "video/mp2t"
+            data, ctype = self.init, "video/mp4"
+        elif name in self.segments:
+            data, ctype = self.segments[name], "video/mp2t"
         else:
             self.send_response(404)
             self.end_headers()
@@ -266,6 +267,74 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(data)
 
 
+class GuardedStreamHandler(StreamHandler):
+    """A stream server that only answers requests carrying the right headers.
+
+    This is how most real CDNs behave: the playlist reads fine, but segments
+    need a Cookie and a Referer or the request is rejected. The stream engine
+    used to build its own requests and ignore those options, so every
+    cookie-walled or proxied stream failed.
+    """
+
+    require_cookie = "session=abc"
+    require_referer = "https://site.test/watch"
+    rejected = 0
+    lock = threading.Lock()
+
+    def do_GET(self):  # noqa: N802
+        cookie = self.headers.get("Cookie", "")
+        referer = self.headers.get("Referer", "")
+        if (
+            cookie != GuardedStreamHandler.require_cookie
+            or referer != GuardedStreamHandler.require_referer
+        ):
+            with GuardedStreamHandler.lock:
+                GuardedStreamHandler.rejected += 1
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        super().do_GET()
+
+
+def test_stream_honours_request_options() -> None:
+    print("\n[X8] stream requests carry Cookie/Referer like plain downloads")
+    GuardedStreamHandler.init = b"INIT" * 16
+    GuardedStreamHandler.segments = {
+        f"seg{i}.ts": bytes([65 + i]) * 4096 for i in range(3)
+    }
+    GuardedStreamHandler.rejected = 0
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GuardedStreamHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/index.m3u8"
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.stream_engine import StreamDownloader
+
+        dest = os.path.join(workdir, "stream.ts")
+        downloader = StreamDownloader(
+            url, dest,
+            DownloadOptions(
+                max_connections=2,
+                cookies=[GuardedStreamHandler.require_cookie],
+                referer=GuardedStreamHandler.require_referer,
+            ),
+        )
+        downloader.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        expected = GuardedStreamHandler.init + b"".join(
+            GuardedStreamHandler.segments[f"seg{i}.ts"] for i in range(3)
+        )
+        check("guarded stream downloaded", got == expected,
+              f"len={len(got)} want={len(expected)}")
+        check("no request was rejected", GuardedStreamHandler.rejected == 0,
+              f"rejected={GuardedStreamHandler.rejected}")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def test_hls_download() -> None:
     print("\n[6] HLS stream download end to end")
     StreamHandler.init = b"INIT" * 16
@@ -283,7 +352,7 @@ def test_hls_download() -> None:
         seen: list = []
         downloader = StreamDownloader(
             url, dest, DownloadOptions(max_connections=4),
-            on_progress=lambda p: seen.append((p.completed, p.total)),
+            on_progress=lambda p: seen.append((p.completed, p.total, p.segment, p.segments)),
         )
         downloader.run()
 
@@ -295,8 +364,13 @@ def test_hls_download() -> None:
         check("stream bytes identical", got == expected,
               f"len={len(got)} want={len(expected)}")
         check("init segment first", got[:len(StreamHandler.init)] == StreamHandler.init)
-        check("reports all segments", seen and seen[-1][0] == seen[-1][1] == 5,
+        check("reports all segments",
+              seen and seen[-1][2] == seen[-1][3] == 5,
               f"last={seen[-1] if seen else None}")
+        # The finished row must show the real size, not the segment count.
+        check("final progress reports real bytes",
+              seen and seen[-1][0] == seen[-1][1] == len(expected),
+              f"last={seen[-1] if seen else None} want={len(expected)}")
     finally:
         server.shutdown()
         shutil.rmtree(workdir, ignore_errors=True)
@@ -1017,6 +1091,9 @@ def test_settings_roundtrip() -> None:
         s.last_filter = "\u89c6\u9891"
         s.user_agent = "UA/9"
         s.default_save_dir = os.path.join(workdir, "dl")
+        s.auto_retry = False
+        s.max_auto_retries = 7
+        s.watch_clipboard = True
         s.window_geometry = b"\x01\x02\x03fake-geometry"
         s.save(path)
         check("settings file written", os.path.exists(path))
@@ -1032,6 +1109,12 @@ def test_settings_roundtrip() -> None:
               f"got {loaded.window_geometry!r}")
         check("default dir restored",
               loaded.default_save_dir == os.path.join(workdir, "dl"))
+        check("auto retry restored", loaded.auto_retry is False,
+              f"got {loaded.auto_retry!r}")
+        check("retry count restored", loaded.max_auto_retries == 7,
+              f"got {loaded.max_auto_retries}")
+        check("clipboard switch restored", loaded.watch_clipboard is True,
+              f"got {loaded.watch_clipboard!r}")
 
         # A corrupt file must fall back to defaults, not crash.
         with open(path, "w", encoding="utf-8") as fh:
@@ -1048,6 +1131,20 @@ def test_settings_roundtrip() -> None:
         fwd = Settings.load(path)
         check("unknown fields ignored", fwd.options.max_connections == 12,
               f"got {fwd.options.max_connections}")
+
+        # Out-of-range retry settings must be clamped, not crash the scheduler.
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "concurrency": 99, "max_auto_retries": -5}, fh)
+        clamped = Settings.load(path)
+        check("concurrency clamped", clamped.concurrency == 16,
+              f"got {clamped.concurrency}")
+        check("retry count clamped", clamped.max_auto_retries == 0,
+              f"got {clamped.max_auto_retries}")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "max_auto_retries": "many"}, fh)
+        check("bad retry count falls back",
+              Settings.load(path).max_auto_retries == 3,
+              "garbage value accepted")
 
         # Missing file.
         check("missing file -> defaults",
@@ -1325,6 +1422,778 @@ def test_merged_track_progress() -> None:
           all(c > 0 for c, _ in fb), f"completions={fb}")
 
 
+class QuietServer(http.server.ThreadingHTTPServer):
+    """A testing server that does not spray tracebacks for aborted clients."""
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+class RangeLiarHandler(http.server.BaseHTTPRequestHandler):
+    """Advertises Range support on HEAD, then always sends a full 200 body."""
+
+    payload = b""
+    gets = 0
+    lock = threading.Lock()
+
+    def log_message(self, *args):
+        pass
+
+    def _headers(self, code: int, length: int) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Last-Modified", "Wed, 01 Jan 2026 00:00:00 GMT")
+        self.send_header("Content-Length", str(length))
+        self.end_headers()
+
+    def do_HEAD(self):  # noqa: N802
+        self._headers(200, len(self.payload))
+
+    def do_GET(self):  # noqa: N802
+        with RangeLiarHandler.lock:
+            RangeLiarHandler.gets += 1
+        # Ignores the Range header entirely.
+        self._headers(200, len(self.payload))
+        self.wfile.write(self.payload)
+
+
+class NoLengthHandler(http.server.BaseHTTPRequestHandler):
+    """Never sends a Content-Length: the body is chunked framed."""
+
+    payload = b""
+
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+
+    def do_GET(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for offset in range(0, len(self.payload), 8192):
+            piece = self.payload[offset:offset + 8192]
+            self.wfile.write(b"%X\r\n" % len(piece) + piece + b"\r\n")
+        self.wfile.write(b"0\r\n\r\n")
+
+
+class ForbiddenHandler(http.server.BaseHTTPRequestHandler):
+    """Knows the file size but refuses every body request."""
+
+    payload = b""
+
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(self.payload)))
+        self.end_headers()
+
+    def do_GET(self):  # noqa: N802
+        self.send_response(403)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+#-- 启动一个只服务单个测试用例的本地 HTTP 服务器 --#
+def start_handler_server(handler, payload: bytes):
+    handler.payload = payload
+    server = QuietServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}/file.bin"
+
+
+def test_http_range_ignored() -> None:
+    """A server that lies about Range must not produce a corrupt file."""
+    print("\n[X5] server ignoring Range falls back instead of corrupting")
+    payload = bytes((i * 11 + 3) % 251 for i in range(2 * 1024 * 1024))
+    RangeLiarHandler.gets = 0
+    server, url = start_handler_server(RangeLiarHandler, payload)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.http_engine import HttpDownloader
+
+        dest = os.path.join(workdir, "file.bin")
+        engine = HttpDownloader(
+            url, dest,
+            DownloadOptions(max_connections=6, hard_cap=8,
+                            min_chunk_size=64 * 1024,
+                            min_work_unit=64 * 1024, max_retries=2),
+        )
+        engine.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("published", os.path.exists(dest), "no file")
+        check("size exact", len(got) == len(payload),
+              f"len={len(got)} want={len(payload)}")
+        check("bytes identical despite ignored Range", got == payload,
+              "content mismatch")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_http_unknown_length() -> None:
+    print("\n[X6] a response with no Content-Length still downloads")
+    payload = bytes((i * 5 + 7) % 251 for i in range(1024 * 1024))
+    server, url = start_handler_server(NoLengthHandler, payload)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.http_engine import HttpDownloader
+
+        dest = os.path.join(workdir, "file.bin")
+        sizes = []
+        engine = HttpDownloader(
+            url, dest, DownloadOptions(max_retries=2),
+            on_progress=lambda p: sizes.append(p.completed),
+        )
+        engine.run()
+        with open(dest, "rb") as fh:
+            got = fh.read()
+        check("unknown-length file published", got == payload,
+              f"len={len(got)} want={len(payload)}")
+        check("progress reported bytes", bool(sizes) and sizes[-1] == len(payload),
+              f"last={sizes[-1] if sizes else None}")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_http_permanent_error() -> None:
+    print("\n[X7] a 403 fails fast instead of burning the retry budget")
+    payload = b"x" * (512 * 1024)
+    server, url = start_handler_server(ForbiddenHandler, payload)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        from core.http_engine import HttpDownloader
+
+        dest = os.path.join(workdir, "file.bin")
+        engine = HttpDownloader(
+            url, dest,
+            DownloadOptions(max_retries=5, min_chunk_size=64 * 1024),
+        )
+        started = time.time()
+        message = ""
+        try:
+            engine.run()
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc)
+        elapsed = time.time() - started
+        check("reports the status code", "403" in message, f"message={message!r}")
+        check("does not retry a permanent failure", elapsed < 3.0,
+              f"elapsed={elapsed:.1f}s")
+        check("nothing published", not os.path.exists(dest), "file exists")
+    finally:
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+class _CountingEngine:
+    """Stand-in engine that stays busy so a pause can be observed mid-run.
+
+    Counting live instances is how a double-launch shows up: two engines on one
+    task would mean two writers on one ``.part`` file.
+    """
+
+    instances = 0
+    live = 0
+    lock = threading.Lock()
+
+    def __init__(self, url, dest, opts, should_cancel=None, on_progress=None):
+        with _CountingEngine.lock:
+            _CountingEngine.instances += 1
+            _CountingEngine.live += 1
+        self.url = url
+        self.dest = dest
+        self.should_cancel = should_cancel or (lambda: False)
+        self.on_progress = on_progress or (lambda p: None)
+
+    def run(self) -> None:
+        from core.downloader import Cancelled, Progress
+
+        try:
+            # Ignore cancellation for a moment: that is exactly the window in
+            # which a user can hit "resume" while the engine is still alive.
+            time.sleep(0.6)
+            self.on_progress(Progress(completed=1, total=2))
+            if self.should_cancel():
+                raise Cancelled()
+            time.sleep(0.2)
+            self.on_progress(Progress(completed=2, total=2))
+            if self.should_cancel():
+                raise Cancelled()
+        finally:
+            with _CountingEngine.lock:
+                _CountingEngine.live -= 1
+
+
+def _reset_counting_engine() -> None:
+    with _CountingEngine.lock:
+        _CountingEngine.instances = 0
+        _CountingEngine.live = 0
+
+
+def test_manager_run_token() -> None:
+    """A pause that has not finished unwinding must not be double-launched."""
+    print("\n[X1] stop-then-resume never starts a second engine")
+    import core.manager as manager_module
+
+    original = manager_module.HttpDownloader
+    manager_module.HttpDownloader = _CountingEngine
+    _reset_counting_engine()
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    manager = None
+    try:
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        task = manager.add("http://example.test/big.bin", workdir, DownloadOptions())
+        manager.resume(task.task_id)
+
+        deadline = time.time() + 5
+        while time.time() < deadline and _CountingEngine.instances == 0:
+            time.sleep(0.02)
+        check("engine started", _CountingEngine.instances == 1,
+              f"instances={_CountingEngine.instances}")
+
+        # Stop and immediately continue: the first engine is still inside its
+        # sleep, so the scheduler must wait for it instead of starting a second.
+        manager.pause(task.task_id)
+        manager.resume(task.task_id)
+        manager._start_pending()
+        check("no second engine while the first unwinds",
+              _CountingEngine.instances == 1,
+              f"instances={_CountingEngine.instances}")
+        check("never two engines at once", _CountingEngine.live <= 1,
+              f"live={_CountingEngine.live}")
+
+        # Once the old engine exits, the queued resume must still happen.
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            states = {t.state for t in manager.tasks()}
+            if TaskState.COMPLETED in states:
+                break
+            time.sleep(0.05)
+        check("queued resume still runs", any(
+            t.state == TaskState.COMPLETED for t in manager.tasks()),
+            f"states={[t.state for t in manager.tasks()]}")
+        check("second engine used for the resume",
+              _CountingEngine.instances == 2,
+              f"instances={_CountingEngine.instances}")
+        check("no engine left running", _CountingEngine.live == 0,
+              f"live={_CountingEngine.live}")
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        manager_module.HttpDownloader = original
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_manager_pause_all_stops_queue() -> None:
+    print("\n[X2] stop-all also stops the queue")
+    import core.manager as manager_module
+
+    original = manager_module.HttpDownloader
+    manager_module.HttpDownloader = _CountingEngine
+    _reset_counting_engine()
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    manager = None
+    try:
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        for index in range(3):
+            manager.add(f"http://example.test/f{index}.bin", workdir, DownloadOptions())
+        manager.resume_all()
+
+        deadline = time.time() + 5
+        while time.time() < deadline and _CountingEngine.instances == 0:
+            time.sleep(0.02)
+        manager.pause_all()
+
+        time.sleep(1.0)
+        states = [t.state for t in manager.tasks()]
+        check("everything paused", all(s == TaskState.PAUSED for s in states),
+              f"states={states}")
+        check("queue did not restart itself", _CountingEngine.instances == 1,
+              f"instances={_CountingEngine.instances}")
+        check("no engine left running", _CountingEngine.live == 0,
+              f"live={_CountingEngine.live}")
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        manager_module.HttpDownloader = original
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_task_file_recovery() -> None:
+    print("\n[X3] a damaged task list is quarantined, never silently lost")
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        state = os.path.join(workdir, "state")
+        os.makedirs(state, exist_ok=True)
+        broken = '{"tasks": [{"task_id": 1, "url": "http://x/'
+        with open(os.path.join(state, "tasks.json"), "w", encoding="utf-8") as fh:
+            fh.write(broken)
+
+        manager = TaskManager(state, concurrency=1)
+        try:
+            backups = [
+                name for name in os.listdir(state)
+                if name.startswith("tasks.json.corrupt-")
+            ]
+            check("damaged file backed up", len(backups) == 1, f"backups={backups}")
+            check("warning surfaced", bool(manager.load_warning), "no warning")
+            check("manager still starts", manager.tasks() == [], "tasks loaded")
+            if backups:
+                with open(os.path.join(state, backups[0]), encoding="utf-8") as fh:
+                    check("backup keeps the original bytes",
+                          fh.read() == broken, "backup altered")
+            # Saving after recovery must not resurrect or overwrite anything.
+            manager.add("http://example.test/after.bin", workdir)
+            if backups:
+                check("backup survives a later save",
+                      os.path.exists(os.path.join(state, backups[0])),
+                      "backup deleted")
+                with open(os.path.join(state, backups[0]), encoding="utf-8") as fh:
+                    check("backup still intact", fh.read() == broken, "backup altered")
+        finally:
+            manager.shutdown()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    print("\n[X4] one bad entry does not discard the whole list")
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        state = os.path.join(workdir, "state")
+        os.makedirs(state, exist_ok=True)
+        document = {
+            "tasks": [
+                {"task_id": 1, "url": "http://example.test/ok.bin",
+                 "file_name": "ok.bin", "save_dir": workdir,
+                 "state": "completed", "total": 10, "completed": 10},
+                {"task_id": 2, "url": "http://example.test/bad.bin"},  # no file_name
+            ]
+        }
+        with open(os.path.join(state, "tasks.json"), "w", encoding="utf-8") as fh:
+            json.dump(document, fh)
+        manager = TaskManager(state, concurrency=1)
+        try:
+            tasks = manager.tasks()
+            check("good entry kept", len(tasks) == 1, f"count={len(tasks)}")
+            check("bad entry reported", bool(manager.load_warning), "no warning")
+        finally:
+            manager.shutdown()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+class NamedHandler(RangeHandler):
+    """Serves any path with a Content-Disposition naming the real file."""
+
+    disposition = 'attachment; filename="report-2026.pdf"'
+
+    def _headers(self, code: int, length: int, extra: dict | None = None) -> None:
+        merged = {"Content-Disposition": NamedHandler.disposition}
+        merged.update(extra or {})
+        super()._headers(code, length, merged)
+
+
+def test_file_name_sanitising() -> None:
+    print("\n[X11] file names are made safe for the filesystem")
+    from core.downloader import (
+        MAX_FILE_NAME,
+        sanitize_file_name,
+        unique_destination,
+    )
+    from core.http_engine import guess_file_name
+
+    check("illegal characters replaced",
+          sanitize_file_name('a<b>c:d"e|f?g*h.zip') == "a_b_c_d_e_f_g_h.zip",
+          f"got {sanitize_file_name('a<b>c:d\"e|f?g*h.zip')!r}")
+    check("path separators replaced",
+          "/" not in sanitize_file_name("dir/name.txt")
+          and "\\" not in sanitize_file_name("dir\\name.txt"),
+          "separator survived")
+    check("trailing dots and spaces dropped",
+          sanitize_file_name("report.  ") == "report",
+          f"got {sanitize_file_name('report.  ')!r}")
+    check("reserved device name escaped",
+          sanitize_file_name("CON") == "_CON",
+          f"got {sanitize_file_name('CON')!r}")
+    check("reserved name with extension escaped",
+          sanitize_file_name("nul.tar.gz").startswith("_"),
+          f"got {sanitize_file_name('nul.tar.gz')!r}")
+    check("dot only becomes fallback",
+          sanitize_file_name("..") == "download",
+          f"got {sanitize_file_name('..')!r}")
+    check("empty becomes fallback",
+          sanitize_file_name("") == "download",
+          f"got {sanitize_file_name('')!r}")
+    check("control characters removed",
+          "\x00" not in sanitize_file_name("a\x00b.txt"),
+          "control char survived")
+    check("unicode kept", sanitize_file_name("视频 1.mp4") == "视频 1.mp4",
+          f"got {sanitize_file_name('视频 1.mp4')!r}")
+    check("hidden file kept", sanitize_file_name(".env") == ".env",
+          f"got {sanitize_file_name('.env')!r}")
+    long_name = sanitize_file_name("x" * 400 + ".mp4")
+    check("long name truncated", len(long_name) <= MAX_FILE_NAME
+          and long_name.endswith(".mp4"), f"len={len(long_name)}")
+    check("content-disposition sanitised",
+          guess_file_name("https://x.test/a", 'attachment; filename="a:b*c?.zip"')
+          == "a_b_c_.zip",
+          f"got {guess_file_name('https://x.test/a', 'attachment; filename=\"a:b*c?.zip\"')!r}")
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    try:
+        target = os.path.join(workdir, "file.bin")
+        open(target, "wb").close()
+        second = unique_destination(workdir, "file.bin")
+        check("never overwrites an existing file",
+              os.path.basename(second) == "file (1).bin",
+              f"got {os.path.basename(second)}")
+        open(second, "wb").close()
+        third = unique_destination(workdir, "file.bin")
+        check("counts up", os.path.basename(third) == "file (2).bin",
+              f"got {os.path.basename(third)}")
+        check("free name untouched",
+              unique_destination(workdir, "other.bin")
+              == os.path.join(workdir, "other.bin"),
+              "unnecessary rename")
+        # A half-written staging file counts as occupied too, otherwise two
+        # concurrent tasks on the same URL would share one .part.
+        staged = os.path.join(workdir, "staged.bin.part")
+        open(staged, "wb").close()
+        check("staging file blocks the name",
+              os.path.basename(unique_destination(workdir, "staged.bin"))
+              == "staged (1).bin",
+              os.path.basename(unique_destination(workdir, "staged.bin")))
+
+        # The manager sanitises names it is handed, too.
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        try:
+            task = manager.add("http://example.test/x.zip", workdir)
+            renamed = manager.rename(task.task_id, 'evil<>name.zip')
+            check("manager rename sanitises", renamed and
+                  manager.tasks()[0].file_name == "evil__name.zip",
+                  f"got {manager.tasks()[0].file_name!r}")
+            check("blank rename refused", manager.rename(task.task_id, "  ") is False,
+                  "blank name accepted")
+        finally:
+            manager.shutdown()
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_content_disposition_naming() -> None:
+    print("\n[X12] the server's Content-Disposition names the file")
+    payload = bytes((i * 3 + 5) % 251 for i in range(256 * 1024))
+    RangeHandler.payload = payload
+    server = QuietServer(("127.0.0.1", 0), NamedHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # No extension and nothing useful in the path: exactly the "download.php"
+    # case where the URL alone gives the wrong name.
+    url = f"http://127.0.0.1:{server.server_address[1]}/download"
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    manager = None
+    try:
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        task = manager.add(url, workdir)
+        check("name starts as a url guess", task.file_name == "download",
+              f"got {task.file_name!r}")
+        manager.resume(task.task_id)
+        _wait_for_state(manager, {TaskState.COMPLETED}, 30)
+        task = manager.tasks()[0]
+        check("named from Content-Disposition",
+              task.file_name == "report-2026.pdf", f"got {task.file_name!r}")
+        first_path = os.path.join(workdir, "report-2026.pdf")
+        check("downloaded under that name", os.path.exists(first_path),
+              "file missing")
+        if os.path.exists(first_path):
+            with open(first_path, "rb") as fh:
+                check("content intact", fh.read() == payload, "content mismatch")
+
+        # A second task with the same URL must not replace the finished file.
+        second = manager.add(url, workdir)
+        manager.resume(second.task_id)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            states = [t.state for t in manager.tasks()]
+            if all(s == TaskState.COMPLETED for s in states):
+                break
+            time.sleep(0.1)
+        states = [t.state for t in manager.tasks()]
+        check("second download finished", all(s == TaskState.COMPLETED for s in states),
+              f"states={states}")
+        check("does not overwrite the first file",
+              os.path.exists(os.path.join(workdir, "report-2026 (1).pdf")),
+              "no (1) copy")
+        check("first file kept intact",
+              os.path.getsize(first_path) == len(payload),
+              "first file changed")
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        server.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_logbook() -> None:
+    print("\n[X13] failures leave a diagnosable trail")
+    from core.logbook import MAX_BYTES, LogBook
+
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    manager = None
+    try:
+        path = os.path.join(workdir, "idm-gui.log")
+        log = LogBook(path)
+        log.info("开始下载")
+        log.warn("自动重试")
+        log.error("连接被重置")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        check("info logged", "[INFO] 开始下载" in text, text)
+        check("warning logged", "[WARN] 自动重试" in text, text)
+        check("error logged", "[ERROR] 连接被重置" in text, text)
+        check("lines carry a timestamp",
+              re.match(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[INFO\]", text) is not None,
+              text[:40])
+
+        # Rotation keeps the file bounded.
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("x" * (MAX_BYTES + 10))
+        log.info("rotate now")
+        check("old log rotated away", os.path.exists(path + ".1"), "no backup")
+        check("new log starts small", os.path.getsize(path) < 4096,
+              f"size={os.path.getsize(path)}")
+
+        # An unwritable location must never turn logging into a crash.
+        blocker = os.path.join(workdir, "blocker")
+        open(blocker, "w", encoding="utf-8").close()
+        try:
+            LogBook(os.path.join(blocker, "x.log")).error("must not raise")
+            check("unwritable log is silent", True)
+        except Exception as exc:  # noqa: BLE001
+            check("unwritable log is silent", False, str(exc))
+
+        # The manager logs its own lifecycle next to the task list.
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        check("manager log sits beside tasks",
+              manager.log.path == os.path.join(workdir, "idm-gui.log"),
+              manager.log.path)
+        task = manager.add("https://x.test/a.zip", workdir)
+        manager.remove(task.task_id)
+        with open(manager.log.path, encoding="utf-8") as fh:
+            text = fh.read()
+        check("task add logged", "任务已添加" in text, text[-300:])
+        check("task removal logged", "已删除" in text, text[-300:])
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+class _OrderEngine:
+    """Records the order tasks are started, then finishes instantly."""
+
+    order: list = []
+    lock = threading.Lock()
+
+    def __init__(self, url, dest, opts, should_cancel=None, on_progress=None):
+        with _OrderEngine.lock:
+            _OrderEngine.order.append(os.path.basename(dest))
+
+    def run(self) -> None:
+        return
+
+
+def test_priority_scheduling() -> None:
+    print("\n[X14] priority decides who gets a free slot")
+    import core.manager as manager_module
+
+    original = manager_module.HttpDownloader
+    manager_module.HttpDownloader = _OrderEngine
+    _OrderEngine.order = []
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    manager = None
+    try:
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        # Port 9 is closed: the name probe fails instantly instead of hanging.
+        tasks = [
+            manager.add(f"http://127.0.0.1:9/file{index}.bin", workdir)
+            for index in range(3)
+        ]
+        manager.pause_all()
+        manager.set_priority(tasks[2].task_id, 2)
+        manager.set_priority(tasks[1].task_id, 1)
+        manager.resume_all()
+
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if all(t.state == TaskState.COMPLETED for t in manager.tasks()):
+                break
+            time.sleep(0.05)
+        states = [t.state for t in manager.tasks()]
+        check("all finished", all(s == TaskState.COMPLETED for s in states),
+              f"states={states}")
+        check("highest priority started first",
+              _OrderEngine.order[:3] == ["file2.bin", "file1.bin", "file0.bin"],
+              f"order={_OrderEngine.order}")
+
+        with open(os.path.join(workdir, "state", "tasks.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        stored = sorted(entry.get("priority", 0) for entry in saved["tasks"])
+        check("priority survives a save", stored == [0, 1, 2], f"stored={stored}")
+
+        # Out-of-range values are clamped instead of breaking the sort.
+        manager.set_priority(tasks[0].task_id, 99)
+        check("high value clamped",
+              manager.tasks()[0].priority == 2,
+              f"got {manager.tasks()[0].priority}")
+        manager.set_priority(tasks[0].task_id, "garbage")
+        check("bad value falls back to normal",
+              manager.tasks()[0].priority == 0,
+              f"got {manager.tasks()[0].priority}")
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        manager_module.HttpDownloader = original
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+class _FlakyEngine:
+    """Fails its first N runs, then succeeds.
+
+    Stands in for a link that drops mid-transfer: the manager is expected to
+    reconnect on its own instead of asking the user to click "resume".
+    """
+
+    failures = 0
+    started = 0
+    error_class: type = Exception
+    lock = threading.Lock()
+
+    def __init__(self, url, dest, opts, should_cancel=None, on_progress=None):
+        with _FlakyEngine.lock:
+            _FlakyEngine.started += 1
+            self.attempt = _FlakyEngine.started
+        self.should_cancel = should_cancel or (lambda: False)
+
+    def run(self) -> None:
+        if self.attempt <= _FlakyEngine.failures:
+            raise _FlakyEngine.error_class("模拟网络中断")
+
+
+def _reset_flaky(failures: int, error_class: type) -> None:
+    with _FlakyEngine.lock:
+        _FlakyEngine.failures = failures
+        _FlakyEngine.started = 0
+        _FlakyEngine.error_class = error_class
+
+
+def _wait_for_state(manager, states, timeout: float) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if manager.tasks() and manager.tasks()[0].state in states:
+            return
+        time.sleep(0.05)
+
+
+def test_manager_auto_retry() -> None:
+    print("\n[X9] a dropped transfer reconnects by itself")
+    from core.downloader import DownloadError
+    import core.manager as manager_module
+
+    original = manager_module.HttpDownloader
+    manager_module.HttpDownloader = _FlakyEngine
+    _reset_flaky(failures=2, error_class=DownloadError)
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    manager = None
+    try:
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        manager.auto_retry_base_delay = 0.05
+        manager.auto_retry_max_delay = 0.1
+        task = manager.add("http://example.test/flaky.bin", workdir, DownloadOptions())
+        manager.resume(task.task_id)
+
+        _wait_for_state(manager, {TaskState.COMPLETED}, 15)
+        task = manager.tasks()[0]
+        check("retried until it worked", task.state == TaskState.COMPLETED,
+              f"state={task.state} error={task.error}")
+        check("exactly three attempts", _FlakyEngine.started == 3,
+              f"started={_FlakyEngine.started}")
+        check("retry budget cleared on success",
+              task.task_id not in manager._retries, "budget still spent")
+        check("retry note removed", not task.description, f"desc={task.description!r}")
+
+        # A manual resume must start counting from scratch.
+        _reset_flaky(failures=0, error_class=DownloadError)
+        manager.remove(task.task_id)
+        again = manager.add("http://example.test/flaky2.bin", workdir, DownloadOptions())
+        manager.resume(again.task_id)
+        _wait_for_state(manager, {TaskState.COMPLETED}, 10)
+        check("manual resume still works", manager.tasks()[-1].state == TaskState.COMPLETED,
+              f"state={manager.tasks()[-1].state}")
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        manager_module.HttpDownloader = original
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_manager_auto_retry_limits() -> None:
+    print("\n[X10] auto-retry knows when to give up")
+    from core.downloader import DownloadError
+    from core.http_engine import PermanentDownloadError
+    import core.manager as manager_module
+
+    original = manager_module.HttpDownloader
+    manager_module.HttpDownloader = _FlakyEngine
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    manager = None
+    try:
+        # A permanent answer (403/404/disk full) is never retried.
+        _reset_flaky(failures=5, error_class=PermanentDownloadError)
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        manager.auto_retry_base_delay = 0.05
+        manager.auto_retry_max_delay = 0.1
+        task = manager.add("http://example.test/denied.bin", workdir, DownloadOptions())
+        manager.resume(task.task_id)
+        _wait_for_state(manager, {TaskState.FAILED}, 10)
+        check("permanent failure is not retried", _FlakyEngine.started == 1,
+              f"started={_FlakyEngine.started}")
+        check("stays failed", manager.tasks()[0].state == TaskState.FAILED,
+              f"state={manager.tasks()[0].state}")
+        manager.shutdown()
+
+        # A transient failure is retried, but only as many times as allowed.
+        manager = None
+        _reset_flaky(failures=99, error_class=DownloadError)
+        manager = TaskManager(os.path.join(workdir, "state2"), concurrency=1)
+        manager.max_auto_retries = 2
+        manager.auto_retry_base_delay = 0.05
+        manager.auto_retry_max_delay = 0.1
+        task = manager.add("http://example.test/broken.bin", workdir, DownloadOptions())
+        manager.resume(task.task_id)
+        _wait_for_state(manager, {TaskState.FAILED}, 20)
+        task = manager.tasks()[0]
+        check("gives up after the budget", task.state == TaskState.FAILED,
+              f"state={task.state}")
+        check("attempts = 1 + max_auto_retries", _FlakyEngine.started == 3,
+              f"started={_FlakyEngine.started}")
+        check("failure reason kept", bool(task.error), "error cleared")
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        manager_module.HttpDownloader = original
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def main() -> int:
     print("IDM-GUI headless checks")
     test_formatting()
@@ -1351,6 +2220,19 @@ def main() -> int:
     test_merged_track_progress()
     test_http_high_concurrency()
     test_manager_persistence()
+    test_http_range_ignored()
+    test_http_unknown_length()
+    test_http_permanent_error()
+    test_stream_honours_request_options()
+    test_file_name_sanitising()
+    test_content_disposition_naming()
+    test_logbook()
+    test_manager_run_token()
+    test_manager_pause_all_stops_queue()
+    test_task_file_recovery()
+    test_manager_auto_retry()
+    test_manager_auto_retry_limits()
+    test_priority_scheduling()
 
     print("\n" + "=" * 52)
     if FAILED:

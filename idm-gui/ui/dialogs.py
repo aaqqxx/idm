@@ -220,7 +220,15 @@ class StreamTaskDialog(QDialog):
 class OptionsDialog(QDialog):
     """Edits the engine tuning used for subsequently added tasks."""
 
-    def __init__(self, options: DownloadOptions, parent=None):
+    def __init__(
+        self,
+        options: DownloadOptions,
+        parent=None,
+        concurrency: int = 4,
+        auto_retry: bool = True,
+        max_auto_retries: int = 3,
+        watch_clipboard: bool = False,
+    ):
         super().__init__(parent)
         self.setWindowTitle("选项")
         self.setMinimumWidth(460)
@@ -235,7 +243,9 @@ class OptionsDialog(QDialog):
 
         self.max_tasks = QSpinBox()
         self.max_tasks.setRange(1, 8)
-        self.max_tasks.setValue(4)
+        # Show the value actually in use, not a hardcoded 4 that silently
+        # reset the setting every time the dialog was opened.
+        self.max_tasks.setValue(max(1, min(int(concurrency), 8)))
 
         self.timeout = QSpinBox()
         self.timeout.setRange(5, 300)
@@ -251,11 +261,26 @@ class OptionsDialog(QDialog):
         self.speed_limit.setValue(options.max_bytes_per_second // 1024)
         self.speed_limit.setSuffix(" KB/s (0=不限)")
 
+        self.auto_retry = QCheckBox("下载失败后自动重连")
+        self.auto_retry.setChecked(bool(auto_retry))
+        self.auto_retry_count = QSpinBox()
+        self.auto_retry_count.setRange(0, 20)
+        self.auto_retry_count.setValue(max(0, min(int(max_auto_retries), 20)))
+        self.auto_retry_count.setSuffix(" 次")
+        self.auto_retry_count.setEnabled(bool(auto_retry))
+        self.auto_retry.toggled.connect(self.auto_retry_count.setEnabled)
+
         form.addRow("每任务最大连接数:", self.connections)
         form.addRow("同时下载任务数:", self.max_tasks)
         form.addRow("连接超时:", self.timeout)
-        form.addRow("重试次数:", self.retries)
+        form.addRow("单次请求重试次数:", self.retries)
         form.addRow("全局限速:", self.speed_limit)
+        form.addRow(self.auto_retry)
+        form.addRow("任务重试次数:", self.auto_retry_count)
+
+        self.watch_clipboard = QCheckBox("监听剪贴板，检测到下载链接时提示")
+        self.watch_clipboard.setChecked(bool(watch_clipboard))
+        form.addRow(self.watch_clipboard)
         tabs.addTab(connection, "连接")
 
         stream = QWidget()
@@ -301,7 +326,8 @@ class OptionsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    def apply_to(self, options: DownloadOptions, max_tasks: int) -> int:
+    #-- 把对话框里的值写回选项对象，返回新的并发任务数 --#
+    def apply_to(self, options: DownloadOptions) -> int:
         """Write the dialog values back; returns the new concurrency."""
         options.max_connections = self.connections.value()
         options.idle_timeout = float(self.timeout.value())
@@ -315,6 +341,15 @@ class OptionsDialog(QDialog):
         quality = {0: 0, 1: 1080, 2: 720, 3: 480, 4: 360}[self.quality.currentIndex()]
         options.prefer_height = quality
         return self.max_tasks.value()
+
+    #-- 自动重试设置：(是否启用, 整任务最多重试几次) --#
+    def retry_settings(self) -> tuple:
+        """Return ``(enabled, max_retries)`` for the automatic reconnect."""
+        return self.auto_retry.isChecked(), self.auto_retry_count.value()
+
+    #-- 是否监听剪贴板 --#
+    def clipboard_value(self) -> bool:
+        return self.watch_clipboard.isChecked()
 
 
 class AboutDialog(QDialog):

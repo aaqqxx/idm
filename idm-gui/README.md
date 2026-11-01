@@ -56,9 +56,9 @@ The engines are Qt-free, so they can be checked headlessly — real transfers
 against a local HTTP server, no network needed:
 
 ```bash
-python test_core.py    # 59 checks: HTTP, HLS, DASH, resume, task persistence
+python test_core.py    # 208 checks: HTTP, HLS, DASH, resume, tasks, settings
 python test_ftp.py     # 28 checks: FTP, driven by an in-process FTP server
-python test_gui.py     # 12 checks: window structure, on whichever Qt binding
+python test_gui.py     # 34 checks: window structure, on whichever Qt binding
 ```
 
 `test_core.py` covers formatting, filename derivation, HLS and DASH parsing,
@@ -66,6 +66,15 @@ real segmented HTTP downloads verified byte-for-byte (including a
 high-concurrency case that catches span double-writes), an end-to-end HLS
 stream assembly, cancellation, HLS and DASH resume after cancellation,
 refusal to resume against a changed playlist, and task persistence.
+
+It also pins the reliability work down with dedicated fixtures: a server that
+advertises `Range` on `HEAD` but answers every `GET` with a full `200` body (the
+file must still come out byte-perfect, not corrupt), a chunked endpoint with no
+`Content-Length` at all, a server that returns `403` (must fail fast instead of
+burning five retries), a cookie/`Referer`-guarded stream, a manager that is
+paused and resumed before the first engine has finished (must never run two
+engines on one file), a truncated `tasks.json` (quarantined, never turned into
+an empty list), and a flaky link that must reconnect by itself.
 
 `test_ftp.py` runs against a purpose-built in-process FTP server
 (`test_ftp_server.py`) that can inject faults. It covers single and parallel
@@ -88,6 +97,36 @@ cancellation, and resume (including rejecting a file whose MDTM changed).
   and window layout are saved and restored on every launch.
 - Task import/export (`??` menu): move unfinished tasks to another machine.
 - Per-task and global progress reporting at 800 ms refresh intervals.
+- Stop/resume is always safe: pausing and immediately resuming never runs two
+  engines on the same file, and "stop" cannot be lost to a thread that is still
+  winding down.
+- Servers that lie about `Range`, answers without `Content-Length`, `403`/`404`
+  failures and a full disk are reported honestly instead of corrupting the file
+  or retrying forever.
+- Automatic retry: a dropped connection, a stalled segment or a `503` reconnects
+  on its own (3 attempts by default, 5s -> 60s backoff) and resumes from the
+  checkpoint. Failures a retry cannot fix -- `403`/`404`, a full disk, an
+  unsupported scheme -- fail immediately with the reason. Progress shows as
+  `自动重试 2/3` in the description column; the switch and the attempt count live
+  in `选项 -> 连接` and are remembered across launches.
+- A damaged task list is backed up as `tasks.json.corrupt-<timestamp>` instead
+  of silently starting empty.
+- File names are taken from the server's `Content-Disposition` when the URL says
+  nothing useful (`download.php?id=7` -> `report.pdf`), cleaned of characters
+  Windows refuses (`<>:"/\|?*`, control codes, reserved names such as `CON`,
+  trailing dots, over-long names), and an existing file is never replaced:
+  the second copy lands as `report (1).pdf`.
+- A half-written staging file counts as occupied too, otherwise two
+  concurrent tasks on the same URL would share one ``.part``.
+- Priority per task (highest / high / normal / low, from the right-click or
+  `下载 -> 优先级` menu): when more tasks than free slots are waiting, the
+  highest priority goes first instead of whoever was added first.
+- Clipboard watcher (off by default, `查看 -> 监听剪贴板`): a copied file link,
+  playlist or video page offers a one-click download. It ignores ordinary web
+  pages and never pops up while the window is in the background.
+- A rolling log next to the task list (`idm-gui.log`, 2 MB cap, two backups)
+  records every add, start, completion, failure reason and automatic retry;
+  `帮助 -> 打开日志文件` opens it.
 
 ## Using a proxy (Clash and friends)
 
@@ -98,6 +137,11 @@ Every engine honors it: segmented HTTP/FTP, HLS/DASH, and yt-dlp video
 pages (including DNS -- a tunneled proxy resolves blocked domains that your
 local DNS would poison). SOCK5 needs the optional `pysocks` package:
 `pip install pysocks`.
+
+The same settings block carries `Cookie`, `Referer`, extra headers and Basic
+auth to the stream engine too, so a cookie-walled CDN does not end up as
+"playlist found, every segment 403" -- that was the behaviour before the stream
+requests were routed through the shared opener.
 
 ## Give it to someone else
 
@@ -153,8 +197,18 @@ The saved file is named from the real video title and merged to `.mp4`.
 
 ## Notes
 
+- Everything the app writes lives under ``~/.idm-gui``: ``tasks.json``, the
+  rolling ``idm-gui.log``, and ``settings.json``. Deleting the folder resets
+  the app to a clean state (it will not touch your downloaded files).
+- A non-normal task priority is only visible in the name column's tooltip;
+  the table keeps its seven columns on purpose.
+
 - Tasks persist in ``~/.idm-gui/tasks.json``; partial files use a ``.part``
   suffix next to the destination and checkpoints live in ``.checkpoints``.
+  If the file cannot be parsed at all (power loss, Task Manager), it is renamed
+  to ``tasks.json.corrupt-<timestamp>`` and a warning says where it went,
+  instead of the next save quietly replacing it with an empty list. A single
+  unreadable *entry* is skipped while the rest of the list still loads.
 - HTTP/HTTPS and FTP both resume an interrupted transfer: the checkpoint records
   each byte span, and the remote object's validator (``ETag``/``Last-Modified``
   for HTTP, ``MDTM`` for FTP) must still match, otherwise the staged bytes are

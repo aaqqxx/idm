@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import sys
 import json
+import urllib.parse
 
 # Allow running as `python idm_gui.py` from anywhere by putting this file's
 # directory on the import path, so `core` and `ui` resolve as packages.
@@ -47,9 +48,9 @@ from qt import (
 
 from core.downloader import (
     DownloadOptions,
+    PRIORITY_LABELS,
     Task,
     TaskState,
-    guess_category,
     human_size,
 )
 from core.manager import TaskManager
@@ -89,6 +90,46 @@ STATUS_COLOR = {
 
 COLUMNS = ["名称", "大小", "状态", "剩余时间", "传输速度", "进度", "描述"]
 
+#: Extensions worth offering when they appear on the clipboard. A web page is
+#: not a download; a file, an archive or a stream manifest is.
+CLIPBOARD_EXTENSIONS = {
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".exe", ".msi", ".apk", ".dmg",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".epub",
+    ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg",
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".ts", ".m3u8", ".mpd",
+}
+
+#: Hosts whose links are worth offering even when there is no extension.
+CLIPBOARD_HOSTS = (
+    "youtube.com", "youtu.be", "bilibili.com", "b23.tv", "vimeo.com",
+    "dailymotion.com",
+)
+
+
+#-- 判断剪贴板文本是否值得提示下载：只认文件/流媒体，不打扰普通网页 --#
+def looks_like_download_url(text: str) -> str:
+    """Return the URL when ``text`` looks like a file or a media page.
+
+    A clipboard watcher is only useful while it stays quiet: offering to
+    download every article link copied on the way to a chat window would be
+    worse than not watching at all.
+    """
+    candidate = (text or "").strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return ""
+    parsed = urllib.parse.urlparse(candidate)
+    if parsed.scheme not in {"http", "https", "ftp"} or not parsed.netloc:
+        return ""
+    path = parsed.path.lower()
+    if os.path.splitext(path)[1] in CLIPBOARD_EXTENSIONS:
+        return candidate
+    host = parsed.netloc.lower()
+    if any(host == name or host.endswith("." + name) for name in CLIPBOARD_HOSTS):
+        return candidate
+    if any(token in path for token in ("download", "/get/", "file=", "m3u8", ".mpd")):
+        return candidate
+    return ""
+
 
 class DownloadWindow(QMainWindow):
     def __init__(self, data_dir: str | None = None) -> None:
@@ -106,6 +147,8 @@ class DownloadWindow(QMainWindow):
             os.path.join(data_dir, "tasks"), on_change=self._schedule_refresh
         )
         self.manager.concurrency = self.settings.concurrency
+        self.manager.auto_retry_enabled = self.settings.auto_retry
+        self.manager.max_auto_retries = self.settings.max_auto_retries
 
         self._build_menu()
         self._build_toolbar()
@@ -114,11 +157,24 @@ class DownloadWindow(QMainWindow):
 
         self._refresh_pending = False
         self._current_filter = self.settings.last_filter or "全部任务"
+        # Row -> task id mapping, so a repaint only rewrites what changed
+        # instead of destroying and rebuilding every cell 800 ms.
+        self._row_ids: list[int] = []
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh)
         self.timer.start(800)
+        # Clipboard watcher: off unless the user turns it on, and never able to
+        # pop a dialog while the window is in the background.
+        self._last_clipboard = ""
+        self._pending_clipboard_url = ""
+        self._clipboard_timer = QTimer(self)
+        self._clipboard_timer.setInterval(1000)
+        self._clipboard_timer.timeout.connect(self._check_clipboard)
+        self._apply_clipboard_watch()
         self._restore_geometry()
         self._refresh()
+        # Report a damaged task list once the window is actually on screen.
+        QTimer.singleShot(200, self._warn_if_needed)
 
     # -- persistence ----------------------------------------------------------
 
@@ -168,6 +224,13 @@ class DownloadWindow(QMainWindow):
 
         download_menu = bar.addMenu("下载(&D)")
         download_menu.addAction("限速…", self.limit_selected)
+        priority_menu = download_menu.addMenu("优先级")
+        for value, label in ((2, "最高"), (1, "高"), (0, "普通"), (-1, "低")):
+            action = priority_menu.addAction(label)
+            action.triggered.connect(
+                lambda _checked=False, v=value: self.set_selected_priority(v)
+            )
+        download_menu.addSeparator()
         speed = download_menu.addMenu("全局限速")
         for label, kbps in [("不限速", 0), ("500 KB/s", 500), ("1 MB/s", 1024),
                             ("5 MB/s", 5120), ("10 MB/s", 10240)]:
@@ -176,8 +239,13 @@ class DownloadWindow(QMainWindow):
 
         view_menu = bar.addMenu("查看(&V)")
         view_menu.addAction("刷新", self._refresh)
+        self._clipboard_action = view_menu.addAction("监听剪贴板")
+        self._clipboard_action.setCheckable(True)
+        self._clipboard_action.setChecked(bool(self.settings.watch_clipboard))
+        self._clipboard_action.toggled.connect(self._toggle_clipboard_watch)
 
         help_menu = bar.addMenu("帮助(&H)")
+        help_menu.addAction("打开日志文件", self.open_log_file)
         help_menu.addAction("关于 IDM-GUI", self.show_about)
 
     def _build_toolbar(self) -> None:
@@ -261,8 +329,7 @@ class DownloadWindow(QMainWindow):
             return
         task = self.manager.add(url, save_dir, self._fresh_options())
         if file_name:
-            task.file_name = file_name
-            task.category = guess_category(file_name)
+            self.manager.rename(task.task_id, file_name)
         self.manager.resume(task.task_id)
         self._refresh()
 
@@ -276,8 +343,7 @@ class DownloadWindow(QMainWindow):
             return
         task = self.manager.add(url, save_dir, self._fresh_options())
         if file_name:
-            task.file_name = file_name
-            task.category = guess_category(file_name)
+            self.manager.rename(task.task_id, file_name)
         self.manager.resume(task.task_id)
         self._refresh()
 
@@ -422,14 +488,117 @@ class DownloadWindow(QMainWindow):
         except OSError:
             subprocess.Popen(["xdg-open", path])
 
+    #-- 打开日志：出问题时能直接看到每次失败的原始原因 --#
+    def open_log_file(self) -> None:
+        import subprocess
+
+        path = self.manager.log.path
+        if not os.path.exists(path):
+            QMessageBox.information(
+                self, "日志", f"还没有产生日志。\n下载开始后会写入：\n{path}"
+            )
+            return
+        try:
+            os.startfile(path)  # type: ignore[attr-defined]
+        except OSError:
+            subprocess.Popen(["xdg-open", path])
+
+    # -- clipboard watcher ----------------------------------------------------
+
+    #-- 按设置开关剪贴板监听定时器 --#
+    def _apply_clipboard_watch(self) -> None:
+        if self.settings.watch_clipboard:
+            self._clipboard_timer.start()
+        else:
+            self._clipboard_timer.stop()
+            self._last_clipboard = ""
+            self._pending_clipboard_url = ""
+
+    #-- 菜单里的“监听剪贴板”开关 --#
+    def _toggle_clipboard_watch(self, enabled: bool) -> None:
+        self.settings.watch_clipboard = bool(enabled)
+        self._apply_clipboard_watch()
+        self._persist_settings()
+        self.status.showMessage(
+            "已开启剪贴板监听：复制下载链接时会提示" if enabled else "已关闭剪贴板监听"
+        )
+
+    #-- 每秒看一次剪贴板：只在窗口在前台时才提示，绝不后台弹窗 --#
+    def _check_clipboard(self) -> None:
+        if not self.settings.watch_clipboard:
+            return
+        if self._pending_clipboard_url:
+            # The link arrived while the window was in the background; offer it
+            # once the user is back instead of stealing focus.
+            if self.isActiveWindow():
+                self._offer_clipboard_url(self._pending_clipboard_url)
+            return
+        try:
+            text = QApplication.clipboard().text()
+        except Exception:  # noqa: BLE001 - clipboard access is best effort
+            return
+        url = looks_like_download_url(text)
+        if not url or url == self._last_clipboard:
+            return
+        self._last_clipboard = url
+        if any(task.url == url for task in self.manager.tasks()):
+            return
+        if not self.isActiveWindow():
+            self._pending_clipboard_url = url
+            return
+        self._offer_clipboard_url(url)
+
+    #-- 弹一次确认；确认后直接加入并开始下载 --#
+    def _offer_clipboard_url(self, url: str) -> None:
+        self._pending_clipboard_url = ""
+        answer = QMessageBox.question(
+            self,
+            "检测到下载链接",
+            f"是否下载这个链接？\n\n{url}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        save_dir = self.settings.default_save_dir or os.path.join(
+            os.path.expanduser("~"), "Downloads"
+        )
+        try:
+            task = self.manager.add(url, save_dir, self._fresh_options())
+            self.manager.resume(task.task_id)
+        except Exception as exc:  # noqa: BLE001 - never break the window
+            QMessageBox.warning(self, "加入下载", f"无法创建任务：{exc}")
+            return
+        self.settings.default_save_dir = save_dir
+        self._persist_settings()
+        self.status.showMessage(f"已加入下载：{task.file_name}")
+        self._refresh()
+
+    #-- 打开选项：读写引擎参数、并发数与自动重试设置，并持久化 --#
     def show_options(self) -> None:
-        dialog = OptionsDialog(self.options, self)
+        dialog = OptionsDialog(
+            self.options,
+            self,
+            self.manager.concurrency,
+            self.manager.auto_retry_enabled,
+            self.manager.max_auto_retries,
+            self.settings.watch_clipboard,
+        )
         if dialog.exec() == dialog.DialogCode.Accepted:
-            concurrency = dialog.apply_to(self.options, 4)
+            concurrency = dialog.apply_to(self.options)
+            retry_enabled, retry_count = dialog.retry_settings()
+            watch = dialog.clipboard_value()
             self.manager.concurrency = concurrency
-            # Remember engine tuning and concurrency for the next launch.
+            self.manager.auto_retry_enabled = retry_enabled
+            self.manager.max_auto_retries = retry_count
+            # Remember engine tuning, concurrency, retry policy and the
+            # clipboard switch for the next launch.
             self.settings.concurrency = concurrency
             self.settings.max_tasks_default = concurrency
+            self.settings.auto_retry = retry_enabled
+            self.settings.max_auto_retries = retry_count
+            self.settings.watch_clipboard = watch
+            self._clipboard_action.setChecked(watch)
+            self._apply_clipboard_watch()
             self._persist_settings()
 
     def show_about(self) -> None:
@@ -458,42 +627,93 @@ class DownloadWindow(QMainWindow):
         # Called from worker threads; the timer-driven refresh does the work.
         self._refresh_pending = True
 
+    #-- 启动提示：任务列表若读取异常，弹一次窗告诉用户备份在哪 --#
+    def _warn_if_needed(self) -> None:
+        warning = self.manager.load_warning
+        if not warning:
+            return
+        self.manager.load_warning = ""
+        QMessageBox.warning(self, "任务列表", warning)
+
+    #-- 刷新表格：行集合不变时只更新变动的单元格，避免闪烁和丢失选中 --#
     def _refresh(self) -> None:
         tasks = self._visible_tasks()
         selected = self._selected_task_id()
-        self.table.setRowCount(len(tasks))
+        self._sync_rows(tasks)
         for row, task in enumerate(tasks):
             self._fill_row(row, task, task.task_id == selected)
         self._update_status()
 
+    #-- 按任务 id 同步表格行数：只有可见任务变化时才增删行和进度条控件 --#
+    def _sync_rows(self, tasks: list[Task]) -> None:
+        ids = [t.task_id for t in tasks]
+        if ids == self._row_ids:
+            return
+        self._row_ids = ids
+        if self.table.rowCount() != len(tasks):
+            self.table.setRowCount(len(tasks))
+        for row in range(len(tasks)):
+            for col in (0, 1, 2, 3, 4, 6):
+                if self.table.item(row, col) is None:
+                    self.table.setItem(row, col, QTableWidgetItem(""))
+            if self.table.cellWidget(row, 5) is None:
+                bar = QProgressBar()
+                bar.setRange(0, 100)
+                bar.setTextVisible(True)
+                self.table.setCellWidget(row, 5, bar)
+
     def _fill_row(self, row: int, task: Task, selected: bool) -> None:
-        name = QTableWidgetItem(task.file_name)
+        name = self.table.item(row, 0)
+        if name is None:
+            name = QTableWidgetItem("")
+            self.table.setItem(row, 0, name)
+        if name.text() != task.file_name:
+            name.setText(task.file_name)
         name.setData(Qt.ItemDataRole.UserRole, task.task_id)
-        self.table.setItem(row, 0, name)
+        # Priority has no column of its own; surface it without adding chrome.
+        name.setToolTip(
+            "" if task.priority == 0
+            else f"优先级：{PRIORITY_LABELS.get(task.priority, task.priority)}"
+        )
 
-        self.table.setItem(row, 1, QTableWidgetItem(task.size_text()))
+        self._set_cell(row, 1, task.size_text())
 
-        status = QTableWidgetItem(STATUS_TEXT.get(task.state, task.state.value))
+        status_text = STATUS_TEXT.get(task.state, task.state.value)
+        status = self._set_cell(row, 2, status_text)
         color = STATUS_COLOR.get(task.state)
         if color:
             status.setForeground(color)
-        if task.state == TaskState.FAILED and task.error:
-            status.setToolTip(task.error)
-        self.table.setItem(row, 2, status)
+        status.setToolTip(task.error if task.state == TaskState.FAILED else "")
 
-        self.table.setItem(row, 3, QTableWidgetItem(task.eta_text()))
-        self.table.setItem(row, 4, QTableWidgetItem(task.speed_text()))
+        self._set_cell(row, 3, task.eta_text())
+        self._set_cell(row, 4, task.speed_text())
 
-        bar = QProgressBar()
-        bar.setRange(0, 100)
-        bar.setValue(int(task.progress_fraction * 100))
-        bar.setTextVisible(True)
-        bar.setFormat(f"{int(task.progress_fraction * 100)}%")
-        self.table.setCellWidget(row, 5, bar)
+        bar = self.table.cellWidget(row, 5)
+        if bar is not None:
+            if task.state == TaskState.DOWNLOADING and task.total <= 0:
+                # No length known yet: show a busy bar rather than a demanded
+                # percentage that would sit at 0 the whole way.
+                bar.setRange(0, 0)
+            else:
+                bar.setRange(0, 100)
+                percent = int(task.progress_fraction * 100)
+                if bar.value() != percent:
+                    bar.setValue(percent)
+                bar.setFormat(f"{percent}%")
 
-        self.table.setItem(row, 6, QTableWidgetItem(task.description or task.error))
-        if selected:
+        self._set_cell(row, 6, task.description or task.error)
+        if selected and self.table.currentRow() != row:
             self.table.selectRow(row)
+
+    #-- 写入单元格文本，内容没变就不碰它，减少重绘 --#
+    def _set_cell(self, row: int, col: int, text: str) -> "QTableWidgetItem":
+        item = self.table.item(row, col)
+        if item is None:
+            item = QTableWidgetItem("")
+            self.table.setItem(row, col, item)
+        if item.text() != text:
+            item.setText(text)
+        return item
 
     def _selected_task_id(self) -> int | None:
         item = self.table.item(self.table.currentRow(), 0)
@@ -522,9 +742,28 @@ class DownloadWindow(QMainWindow):
         menu.addAction("打开所在目录", self.open_selected_dir)
         menu.addSeparator()
         menu.addAction("限速…", self.limit_selected)
+        priority = menu.addMenu("优先级")
+        for value, label in ((2, "最高"), (1, "高"), (0, "普通"), (-1, "低")):
+            act = priority.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(task.priority == value)
+            act.triggered.connect(
+                lambda _checked=False, v=value: self.set_selected_priority(v)
+            )
         menu.addSeparator()
         menu.addAction("删除任务", self.remove_selected)
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    #-- 设置选中任务的调度优先级（高优先级先占用并发槽位） --#
+    def set_selected_priority(self, priority: int) -> None:
+        task = self.selected_task()
+        if task is None:
+            return
+        self.manager.set_priority(task.task_id, priority)
+        self.status.showMessage(
+            f"{task.file_name}：优先级 {PRIORITY_LABELS.get(priority, priority)}"
+        )
+        self._refresh()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.timer.stop()

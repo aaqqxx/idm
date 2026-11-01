@@ -18,12 +18,14 @@ import hashlib
 import json
 import os
 import threading
+import time
 import urllib.request
 from typing import Callable, Optional
 
 from .dash_parser import parse_mpd
 from .downloader import Cancelled, DownloadError, DownloadOptions, Progress, RateLimiter
 from .hls_parser import parse_m3u8
+from .http_engine import build_opener
 from .stream_models import StreamSegment, looks_like_stream, select_variant
 
 #: Checkpoint manifest version; bump if the on-disk layout changes.
@@ -93,6 +95,7 @@ class StreamDownloader:
         self._speed = 0.0
         self._last_sample = 0.0
         self._last_bytes = 0
+        self._last_emit = 0.0
         self._bytes = 0
         self._error: Optional[str] = None
         self._segments = []
@@ -101,19 +104,107 @@ class StreamDownloader:
         self._manifest_text = ""
         self.total_bytes = 0
 
-    def _fetch(self, url: str, byte_range=None) -> bytes:
+    #-- 打开一个流请求：走统一的 opener，代理/Cookie/Referer/认证全部生效 --#
+    def _open(self, url: str, byte_range=None):
+        """Open a stream request through the shared opener.
+
+        Building the request by hand used to skip the configured proxy and the
+        Cookie/Referer/Basic-auth options, so every stream download failed for
+        users behind Clash even though plain downloads worked.
+        """
+        opener = build_opener(self.opts)
         req = urllib.request.Request(url)
-        req.add_header("User-Agent", self.opts.user_agent)
-        req.add_header("Accept-Encoding", "identity")
         if byte_range and byte_range[0] is not None:
             offset, length = byte_range
             req.add_header("Range", f"bytes={offset}-{offset + length - 1}")
-        with urllib.request.urlopen(req, timeout=self.opts.idle_timeout) as resp:
-            return resp.read(512 * 1024 * 1024)
+        return opener.open(req, timeout=self.opts.idle_timeout)
+
+    #-- 读取一个小对象（清单、密钥、加密分段）到内存 --#
+    def _fetch(self, url: str, byte_range=None) -> bytes:
+        # 64 MiB is a generous ceiling for a manifest, a key, or one encrypted
+        # segment; the old 512 MiB allowance invited an out-of-memory crash.
+        with self._open(url, byte_range) as resp:
+            return resp.read(64 * 1024 * 1024)
+
+    #-- 读取流清单，失败时退避重试，避免一次抖动就整单失败 --#
+    def _fetch_manifest(self, url: str) -> str:
+        last_error = ""
+        for attempt in range(self.opts.max_retries + 1):
+            if self.should_cancel():
+                raise Cancelled()
+            try:
+                return self._fetch(url).decode("utf-8", "replace")
+            except Exception as exc:  # noqa: BLE001 - retried below
+                last_error = str(exc) or exc.__class__.__name__
+                time.sleep(min(0.5 * (2 ** attempt), 5.0))
+        raise DownloadError(f"无法读取流清单：{last_error}")
+
+    #-- 把一个分段直接流式写进暂存文件，大分段不再整块占用内存 --#
+    def _fetch_segment_to_file(self, index: int, segment) -> int:
+        """Stream one segment straight to its staging file.
+
+        A single HLS/DASH segment can be hundreds of megabytes; reading it into
+        memory in full is what turned a long stream into a RAM problem.
+        """
+        final = self._segment_file(index)
+        tmp = final + ".download"
+        written = 0
+        try:
+            with self._open(segment.url, segment.byte_range) as resp:
+                with open(tmp, "wb") as out:
+                    while True:
+                        if self.should_cancel():
+                            raise Cancelled()
+                        block = resp.read(self.opts.buffer_size)
+                        if not block:
+                            break
+                        if self.limiter:
+                            self.limiter.take(len(block))
+                        out.write(block)
+                        written += len(block)
+                        self._add_bytes(len(block))
+                    out.flush()
+                    os.fsync(out.fileno())
+            os.replace(tmp, final)
+        except BaseException:
+            # A cancelled or failed segment must not leave a half file that a
+            # later resume would mistake for a finished one.
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return written
+
+    #-- 累加已下载字节、采样速度并按需上报进度 --#
+    def _add_bytes(self, count: int) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._bytes += count
+            if now - self._last_sample >= 0.5:
+                elapsed = max(now - self._last_sample, 1e-6)
+                self._speed = (self._bytes - self._last_bytes) / elapsed
+                self._last_sample = now
+                self._last_bytes = self._bytes
+            done, total = self._done_count, len(self._segments)
+            active, speed = self._active, self._speed
+        if now - self._last_emit < 0.2:
+            return
+        self._last_emit = now
+        self.on_progress(
+            Progress(
+                completed=done,
+                total=total,
+                active=active,
+                speed=speed,
+                segment=done,
+                segments=total,
+            )
+        )
 
     def _load_manifest(self) -> str:
         """Download the manifest and resolve it into an ordered segment list."""
-        text = self._fetch(self.url).decode("utf-8", "replace")
+        text = self._fetch_manifest(self.url)
         kind = looks_like_stream(text)
 
         if kind == "dash":
@@ -127,7 +218,7 @@ class StreamDownloader:
             variant = select_variant(variants, self.opts.prefer_height)
             if not variant.url:
                 raise DownloadError("流清单中缺少媒体地址")
-            text = self._fetch(variant.url).decode("utf-8", "replace")
+            text = self._fetch_manifest(variant.url)
             is_master, variants, segments = parse_m3u8(text, variant.url)
             guard += 1
 
@@ -217,10 +308,10 @@ class StreamDownloader:
 
     # -- workers --------------------------------------------------------------
 
+    #-- 下载一个分段：优先流式落盘，加密分段才整块解密后写入 --#
     def _segment_worker(self, index: int, segment) -> None:
         if self.should_cancel():
             return
-        import time
 
         last_error = ""
         for attempt in range(self.opts.max_retries + 1):
@@ -229,23 +320,18 @@ class StreamDownloader:
             try:
                 with self._lock:
                     self._active += 1
-                data = self._fetch(segment.url, segment.byte_range)
                 if segment.key_uri:
+                    data = self._fetch(segment.url, segment.byte_range)
                     data = self._decrypt(data, segment)
-                if self.limiter:
-                    self.limiter.take(len(data))
-                self._write_segment(index, data)
+                    if self.limiter:
+                        self.limiter.take(len(data))
+                    self._write_segment(index, data)
+                    self._add_bytes(len(data))
+                else:
+                    self._fetch_segment_to_file(index, segment)
                 with self._lock:
                     self._done.add(index)
-                    self._bytes += len(data)
                     self._done_count += 1
-                    now = time.monotonic()
-                    if now - self._last_sample >= 0.5:
-                        self._speed = (self._bytes - self._last_bytes) / (
-                            now - self._last_sample
-                        )
-                        self._last_sample = now
-                        self._last_bytes = self._bytes
                     done, total, active = (
                         self._done_count,
                         len(self._segments),
@@ -263,8 +349,11 @@ class StreamDownloader:
                     )
                 )
                 return
+            except Cancelled:
+                # Pausing is not a failure: do not burn retries on it.
+                return
             except Exception as exc:  # noqa: BLE001
-                last_error = str(exc)
+                last_error = str(exc) or exc.__class__.__name__
                 time.sleep(min(0.25 * (2 ** attempt), 3.0))
             finally:
                 with self._lock:
@@ -309,27 +398,54 @@ class StreamDownloader:
         if self._error:
             raise DownloadError(self._error)
 
-        # Assemble in playlist order and publish atomically.
+        # Assemble in playlist order and publish atomically. Assembly of a long
+        # stream takes real time, so it has to stay cancellable and report
+        # progress instead of looking frozen at "download 100%".
         os.makedirs(os.path.dirname(self.dest_path) or ".", exist_ok=True)
         work_path = self.dest_path + ".part"
         total = 0
-        with open(work_path, "wb") as out:
-            for index in range(len(self._segments)):
-                path = self._segment_file(index)
-                try:
-                    with open(path, "rb") as seg:
-                        # Copy in blocks so a large segment does not balloon
-                        # memory during assembly.
-                        while True:
-                            block = seg.read(1024 * 1024)
-                            if not block:
-                                break
-                            out.write(block)
-                            total += len(block)
-                except OSError as exc:
-                    raise DownloadError(f"分段 {index} 缺失: {exc}") from exc
-            out.flush()
-            os.fsync(out.fileno())
+        reported = 0
+        try:
+            with open(work_path, "wb") as out:
+                for index in range(len(self._segments)):
+                    path = self._segment_file(index)
+                    try:
+                        with open(path, "rb") as seg:
+                            # Copy in blocks so a large segment does not balloon
+                            # memory during assembly.
+                            while True:
+                                if self.should_cancel():
+                                    raise Cancelled()
+                                block = seg.read(1024 * 1024)
+                                if not block:
+                                    break
+                                out.write(block)
+                                total += len(block)
+                                if total - reported >= 8 * 1024 * 1024:
+                                    reported = total
+                                    self.on_progress(
+                                        Progress(
+                                            completed=total,
+                                            total=0,
+                                            active=0,
+                                            speed=self._speed,
+                                            segment=index,
+                                            segments=len(self._segments),
+                                            phase="合并分段中…",
+                                        )
+                                    )
+                    except OSError as exc:
+                        raise DownloadError(f"分段 {index} 缺失: {exc}") from exc
+                out.flush()
+                os.fsync(out.fileno())
+        except Cancelled:
+            # The staged segments are still on disk, so a resume can reassemble
+            # later; the half-written output must not linger under any name.
+            try:
+                os.remove(work_path)
+            except OSError:
+                pass
+            raise
 
         self.total_bytes = total
         os.replace(work_path, self.dest_path)
@@ -337,10 +453,12 @@ class StreamDownloader:
         # The finished file is published; the staging directory is now junk.
         self._wipe_staging()
 
+        # Report real bytes at the end so the row stops claiming the file is as
+        # big as the number of segments.
         self.on_progress(
             Progress(
-                completed=len(self._segments),
-                total=len(self._segments),
+                completed=total,
+                total=total,
                 active=0,
                 speed=self._speed,
                 segment=len(self._segments),

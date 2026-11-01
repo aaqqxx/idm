@@ -119,6 +119,9 @@ class Task:
     connections: int = 0
     error: str = ""
     options: DownloadOptions = field(default_factory=DownloadOptions)
+    #: Scheduling weight: higher runs first when slots are scarce.
+    #: -1 low, 0 normal, 1 high, 2 highest.
+    priority: int = 0
 
     # Not persisted; used for display only.
     last_contact: str = ""
@@ -164,6 +167,18 @@ class Task:
         return cls(state=state, options=opts, **payload)
 
 
+#: Human labels for ``Task.priority``.
+PRIORITY_LABELS = {-1: "低", 0: "普通", 1: "高", 2: "最高"}
+
+
+#-- 把任意输入收敛到合法优先级，避免坏值把调度顺序搞乱 --#
+def clamp_priority(value) -> int:
+    try:
+        return max(-1, min(int(value), 2))
+    except (TypeError, ValueError):
+        return 0
+
+
 def human_size(num: float) -> str:
     """Render a byte count the way a download manager shows sizes."""
     if num <= 0:
@@ -203,6 +218,85 @@ def guess_category(file_name: str) -> str:
     if ext in {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m3u8", ".mpd"}:
         return "视频"
     return "文档"
+
+
+#: Characters Windows rejects in a file name. They are replaced rather than
+#: dropped so two different names cannot silently collapse into one.
+ILLEGAL_NAME_CHARS = '<>:"/\\|?*'
+
+#: Device names Windows refuses even with an extension (``CON.txt`` is as bad
+#: as ``CON``), so they are escaped instead of accepted.
+RESERVED_NAMES = {
+    "con", "prn", "aux", "nul",
+    *(f"com{index}" for index in range(1, 10)),
+    *(f"lpt{index}" for index in range(1, 10)),
+}
+
+#: Longest name we will create, leaving headroom for the folder under MAX_PATH.
+MAX_FILE_NAME = 180
+
+
+#-- 把任意字符串整理成各平台都能落盘的文件名（按 Windows 最严格规则） --#
+def sanitize_file_name(name: str, fallback: str = "download") -> str:
+    """Make ``name`` safe to create on disk on any platform.
+
+    A name taken from a URL path or from ``Content-Disposition`` can contain
+    ``<>:"/\\|?*``, control characters, a trailing dot, or a reserved device
+    name such as ``CON``. ``open()`` then fails with "invalid argument", which
+    used to surface as a plain "download failed" for perfectly good links.
+    """
+    text = "".join(
+        ("_" if ch in ILLEGAL_NAME_CHARS else ch)
+        for ch in (name or "")
+        if ord(ch) >= 32
+    )
+    # Windows silently drops trailing dots and spaces; do it explicitly so the
+    # name we show is the name we create.
+    text = text.strip().rstrip(" .")
+    if not text:
+        return fallback
+
+    stem, _dot, ext = text.rpartition(".")
+    if not stem and ext:
+        # ".bashrc" has no extension, it is all stem.
+        stem, ext = text, ""
+    stem = stem.rstrip(" .")
+    # Windows compares the part before the *first* dot against device names.
+    if stem.split(".")[0].lower() in RESERVED_NAMES:
+        stem = f"_{stem}"
+    if not stem:
+        return fallback
+
+    suffix = f".{ext}" if ext else ""
+    max_stem = max(1, MAX_FILE_NAME - len(suffix))
+    if len(stem) > max_stem:
+        stem = stem[:max_stem].rstrip(" .") or fallback
+    return f"{stem}{suffix}"
+
+
+#-- 目标已存在时给出不覆盖的备用名：name (1).ext --#
+def unique_destination(directory: str, file_name: str, limit: int = 200) -> str:
+    """Return a path that does not exist yet instead of overwriting a file.
+
+    Different URLs share a basename all the time (``download``, ``index.php``),
+    and publishing used to replace whatever was already there -- a finished
+    download lost without a word. A half-written ``.part`` counts as occupied
+    too, otherwise two concurrent tasks on the same name clobber each other's
+    staging file.
+    """
+
+    def occupied(name: str) -> bool:
+        path = os.path.join(directory, name)
+        return os.path.exists(path) or os.path.exists(path + ".part")
+
+    if not occupied(file_name):
+        return os.path.join(directory, file_name)
+    stem, ext = os.path.splitext(file_name)
+    for index in range(1, limit + 1):
+        candidate_name = f"{stem} ({index}){ext}"
+        if not occupied(candidate_name):
+            return os.path.join(directory, candidate_name)
+    return os.path.join(directory, f"{stem} ({int(time.time())}){ext}")
 
 
 class Cancelled(Exception):

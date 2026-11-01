@@ -10,6 +10,35 @@ Internet Download Manager is a Go-based application designed to manage and facil
 - Detailed download progress tracking and status updates.
 - Cross-platform compatibility.
 
+## Desktop app (`idm-gui`)
+
+`idm-gui/` is a standalone PyQt desktop client modelled on Internet Download
+Manager 6.43. It does not talk to the Go server: it is its own program with its
+own engine, and it is what the "download manager" experience means in this repo.
+
+```
+idm-gui/
+  core/            # Qt-free engine + task management
+    manager.py     # TaskManager: persistence, scheduling, run tokens, auto-retry
+    downloader.py  # task model, options, rate limiter, checkpoints
+    http_engine.py # segmented HTTP/HTTPS, no-length fallback, error classes
+    ftp_engine.py  # segmented FTP via REST
+    stream_engine.py # HLS/DASH fetch, staging, assembly
+    ytdlp_engine.py  # YouTube & video pages via yt-dlp
+    settings.py, sniff.py, hls_parser.py, dash_parser.py, stream_models.py
+    logbook.py       # rotating log beside the task list
+  ui/dialogs.py    # task, stream, options, speed-limit and about dialogs
+  idm_gui.py       # main window
+  test_core.py     # 208 headless checks (HTTP, HLS, DASH, manager, settings)
+  test_ftp.py      # 28 checks against an in-process FTP server
+  test_gui.py      # 34 checks of the window on whichever Qt binding
+```
+
+Run it with `python idm_gui.py` (or double-click `run.bat`); see
+[`idm-gui/README.md`](idm-gui/README.md) for installation, proxy/stream
+handling and packaging. Change history for both halves of the project lives in
+[`log.md`](log.md).
+
 ## Segmented download engine
 
 The transfer core (`internal/download`) is a multi-connection segmented downloader. Its

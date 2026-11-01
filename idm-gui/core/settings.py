@@ -29,6 +29,12 @@ class Settings:
     window_geometry: bytes = b""
     window_state: bytes = b""
     max_tasks_default: int = 4
+    #: Reconnect a failed transfer on its own (IDM's automatic resume), and how
+    #: many times before giving up and showing the error.
+    auto_retry: bool = True
+    max_auto_retries: int = 3
+    #: Offer to download a link that shows up on the clipboard (IDM's watcher).
+    watch_clipboard: bool = False
 
     # -- persistence ----------------------------------------------------------
 
@@ -86,8 +92,17 @@ class Settings:
                 payload[key] = b""
         settings = cls(options=options, **payload)
         # Guard against nonsense that would break the scheduler.
-        settings.concurrency = max(1, min(int(settings.concurrency), 16))
+        settings.concurrency = _clamped_int(settings.concurrency, 1, 16, 4)
+        settings.max_auto_retries = _clamped_int(settings.max_auto_retries, 0, 20, 3)
         return settings
+
+
+#-- 把配置里的整数夹在合理范围，坏值退回默认，避免加载即崩 --#
+def _clamped_int(value, low: int, high: int, default: int) -> int:
+    try:
+        return max(low, min(int(value), high))
+    except (TypeError, ValueError):
+        return default
 
 
 def settings_path(data_dir: str) -> str:
