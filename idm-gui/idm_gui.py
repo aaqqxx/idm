@@ -27,7 +27,7 @@ from qt import (
     QColor,
     QFileDialog,
     QHeaderView,
-    QIcon,
+    QInputDialog,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -327,7 +327,7 @@ class DownloadWindow(QMainWindow):
         if not url:
             QMessageBox.warning(self, "新建任务", "请输入下载地址。")
             return
-        task = self.manager.add(url, save_dir, self._fresh_options())
+        task = self.manager.add(url, save_dir, self._fresh_options(), dialog.mirrors())
         if file_name:
             self.manager.rename(task.task_id, file_name)
         self.manager.resume(task.task_id)
@@ -742,6 +742,7 @@ class DownloadWindow(QMainWindow):
         menu.addAction("打开所在目录", self.open_selected_dir)
         menu.addSeparator()
         menu.addAction("限速…", self.limit_selected)
+        menu.addAction("备用地址…", self.edit_mirrors)
         priority = menu.addMenu("优先级")
         for value, label in ((2, "最高"), (1, "高"), (0, "普通"), (-1, "低")):
             act = priority.addAction(label)
@@ -753,6 +754,25 @@ class DownloadWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction("删除任务", self.remove_selected)
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    #-- 编辑备用地址：主地址挂了自动换用，界面里随时可改 --#
+    def edit_mirrors(self) -> None:
+        task = self.selected_task()
+        if task is None:
+            return
+        current = " ".join(task.mirrors)
+        text, ok = QInputDialog.getText(
+            self,
+            "备用地址",
+            "主地址失败时依次尝试的地址（空格或分号分隔，留空表示不需要）：",
+            text=current,
+        )
+        if not ok:
+            return
+        parts = [p for p in text.replace(";", " ").replace(",", " ").split() if p]
+        self.manager.set_mirrors(task.task_id, parts)
+        self.status.showMessage(f"备用地址已更新：{len(parts)} 个")
+        self._refresh()
 
     #-- 设置选中任务的调度优先级（高优先级先占用并发槽位） --#
     def set_selected_priority(self, priority: int) -> None:

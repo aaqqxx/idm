@@ -15,12 +15,14 @@ from typing import Callable, Optional
 
 from .downloader import (
     Cancelled,
+    Checkpoint,
     DownloadError,
     DownloadOptions,
     PRIORITY_LABELS,
     Progress,
     Task,
     TaskState,
+    checkpoint_path,
     clamp_priority,
     guess_category,
     sanitize_file_name,
@@ -31,6 +33,7 @@ from .http_engine import (
     HttpDownloader,
     PermanentDownloadError,
     guess_file_name,
+    is_disk_error,
     probe,
 )
 from .logbook import LogBook
@@ -190,8 +193,18 @@ class TaskManager:
         with self._lock:
             return list(self._tasks)
 
-    def add(self, url: str, save_dir: str, options: Optional[DownloadOptions] = None) -> Task:
-        """Create a task. The file name is guessed from the URL."""
+    def add(
+        self,
+        url: str,
+        save_dir: str,
+        options: Optional[DownloadOptions] = None,
+        mirrors: Optional[list] = None,
+    ) -> Task:
+        """Create a task. The file name is guessed from the URL.
+
+        ``mirrors`` are tried in order when the primary address fails, so a
+        file that one host has dropped can still arrive from another.
+        """
         options = options or DownloadOptions()
         file_name = sanitize_file_name(guess_file_name(url))
         task = Task(
@@ -202,6 +215,7 @@ class TaskManager:
             category=guess_category(file_name),
             protocol=self._protocol_of(url),
             options=options,
+            mirrors=[m for m in (mirrors or []) if m and m != url],
         )
         self._next_id += 1
         with self._lock:
@@ -574,6 +588,65 @@ class TaskManager:
         if queued:
             self._notify()
 
+    #-- 主地址失败时切换到下一个备用地址：清掉半成品与断点，从头再来 --#
+    def _try_next_mirror(self, task: Task, token: int, exc: BaseException) -> bool:
+        """Retarget a failed task at its next mirror and requeue it.
+
+        A half-written file and a checkpoint from another host describe bytes
+        that mirror may not have, so both are discarded -- splicing two sources
+        into one file would look like success and produce garbage.
+        """
+        if isinstance(exc, Cancelled) or is_disk_error(exc):
+            return False
+        with self._lock:
+            if self._runs.get(task.task_id) != token:
+                return False
+            remaining = list(task.mirrors or [])
+            if not remaining:
+                return False
+            replacement = remaining.pop(0)
+            dest = os.path.join(task.save_dir, task.file_name)
+            state_dir = task.options.state_directory or os.path.join(
+                task.save_dir, ".checkpoints"
+            )
+            try:
+                Checkpoint(checkpoint_path(state_dir, task.url, dest)).clear()
+            except OSError:
+                pass
+            try:
+                os.remove(dest + ".part")
+            except OSError:
+                pass
+            task.mirrors = remaining
+            task.url = replacement
+            task.protocol = self._protocol_of(replacement)
+            task.state = TaskState.QUEUED
+            task.completed = 0
+            task.total = 0
+            task.speed = 0.0
+            task.error = ""
+            task.description = f"已换用备用地址（还剩 {len(remaining)} 个）"
+            self._save()
+        self.log.warn(
+            f"任务 #{task.task_id} 主地址失败（{exc}），改用备用地址 {replacement}"
+        )
+        return True
+
+    #-- 设置备用地址列表（界面里可随时改） --#
+    def set_mirrors(self, task_id: int, mirrors: list) -> None:
+        cleaned = [m for m in (mirrors or []) if m]
+        with self._lock:
+            task = self._find(task_id)
+            if task is None:
+                return
+            cleaned = [m for m in cleaned if m != task.url]
+            if task.mirrors == cleaned:
+                return
+            task.mirrors = cleaned
+            self._save()
+        self.log.info(f"任务 #{task_id} 备用地址 {len(cleaned)} 个")
+        self._notify()
+
     #-- 启动一个任务的工作线程，并用运行令牌隔离新旧运行 --#
     def _launch(self, task: Task) -> None:
         cancel = threading.Event()
@@ -599,8 +672,14 @@ class TaskManager:
             except DownloadError as exc:
                 if self._schedule_auto_retry(task, token, exc):
                     return
+                # Retrying this host is pointless (or it ran out of budget), so
+                # an alternate address gets a chance before giving up.
+                if self._try_next_mirror(task, token, exc):
+                    return
                 self._apply_state(task, token, TaskState.FAILED, str(exc))
             except Exception as exc:  # noqa: BLE001
+                if self._try_next_mirror(task, token, exc):
+                    return
                 self._apply_state(task, token, TaskState.FAILED, str(exc))
             finally:
                 self._end_run(task.task_id, token, cancel)

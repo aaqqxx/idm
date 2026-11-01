@@ -122,6 +122,8 @@ class Task:
     #: Scheduling weight: higher runs first when slots are scarce.
     #: -1 low, 0 normal, 1 high, 2 highest.
     priority: int = 0
+    #: Alternate addresses tried in order when :attr:`url` keeps failing.
+    mirrors: list = field(default_factory=list)
 
     # Not persisted; used for display only.
     last_contact: str = ""

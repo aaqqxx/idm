@@ -61,6 +61,7 @@ QFileDialog = QtWidgets.QFileDialog
 QFormLayout = QtWidgets.QFormLayout
 QHBoxLayout = QtWidgets.QHBoxLayout
 QHeaderView = QtWidgets.QHeaderView
+QInputDialog = QtWidgets.QInputDialog
 QListWidget = QtWidgets.QListWidget
 QListWidgetItem = QtWidgets.QListWidgetItem
 QLabel = QtWidgets.QLabel

@@ -29,9 +29,9 @@ idm-gui/
     logbook.py       # rotating log beside the task list
   ui/dialogs.py    # task, stream, options, speed-limit and about dialogs
   idm_gui.py       # main window
-  test_core.py     # 208 headless checks (HTTP, HLS, DASH, manager, settings)
+  test_core.py     # 224 headless checks (HTTP, HLS, DASH, manager, settings)
   test_ftp.py      # 28 checks against an in-process FTP server
-  test_gui.py      # 34 checks of the window on whichever Qt binding
+  test_gui.py      # 37 checks of the window on whichever Qt binding
 ```
 
 Run it with `python idm_gui.py` (or double-click `run.bat`); see

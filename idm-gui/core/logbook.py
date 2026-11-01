@@ -28,7 +28,10 @@ class LogBook:
     #-- 写一行日志；任何失败都静默放弃，日志绝不能影响下载 --#
     def write(self, level: str, message: str) -> None:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        line = f"{stamp} [{level}] {message}\n"
+        # Multi-line failures (a redirect chain, for example) are folded onto
+        # one line so the log stays greppable.
+        flattened = message.replace("\r", " ").replace("\n", " | ")
+        line = f"{stamp} [{level}] {flattened}\n"
         with self._lock:
             try:
                 os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)

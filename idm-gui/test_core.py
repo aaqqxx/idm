@@ -1998,6 +1998,152 @@ def test_logbook() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    """Serves the redirect shapes that break a download in different ways."""
+
+    def log_message(self, *args):
+        pass
+
+    def _redirect(self, code: int, location: str) -> None:
+        self.send_response(code)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):  # noqa: N802
+        if self.path == "/moved":
+            self._redirect(302, "/file.bin")
+            return
+        if self.path == "/dead":
+            # The shape a parked domain produces: another host, path dropped.
+            self._redirect(301, "http://127.0.0.1:9/")
+            return
+        if self.path == "/loop":
+            self._redirect(302, "/loop")
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", "4096")
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def do_GET(self):  # noqa: N802
+        if self.path in ("/moved", "/dead", "/loop"):
+            self.do_HEAD()
+            return
+        payload = b"x" * 4096
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def test_redirect_diagnostics() -> None:
+    print("\n[X15] a dead link is not reported as a network fault")
+    from core.downloader import DownloadError
+    from core.http_engine import RedirectTrace, describe_failure, probe
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        # A healthy CDN-style redirect (same host, path kept) must not be
+        # mistaken for a dead link.
+        size, _ranged, _validator, final_url, _disp = probe(base + "/moved", DownloadOptions())
+        check("healthy redirect still probes", size == 4096, f"size={size}")
+        check("healthy redirect keeps its path", final_url.endswith("/file.bin"), final_url)
+
+        try:
+            probe(base + "/dead", DownloadOptions())
+            check("dead link fails", False, "no error raised")
+        except DownloadError as exc:
+            text = str(exc)
+            check("dead link fails", True)
+            check("names the other site",
+                  "被重定向到另一个站点 127.0.0.1:9" in text, text[:140])
+            check("notes the lost path", "原文件名和路径在跳转中丢失" in text, text[:140])
+            check("warns the file is probably gone",
+                  "源文件可能已不存在" in text, text[:140])
+            check("shows the hop chain", "跳转链" in text, text[:200])
+
+        try:
+            probe(base + "/loop", DownloadOptions())
+            check("redirect loop fails", False, "no error raised")
+        except DownloadError as exc:
+            text = str(exc)
+            check("redirect loop reported", "循环重定向" in text, text[:140])
+
+        # A failure with no redirect keeps the short, familiar message.
+        plain = describe_failure("http://x.test/a.zip", RedirectTrace(), OSError("拒绝连接"))
+        check("plain failure stays short",
+              "跳转链" not in plain and "拒绝连接" in plain, plain[:100])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _MissingHandler(http.server.BaseHTTPRequestHandler):
+    """Every path is gone: the shape of a host that dropped the file."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):  # noqa: N802
+        self.send_error(404)
+
+    def do_GET(self):  # noqa: N802
+        self.send_error(404)
+
+
+def test_mirror_fallback() -> None:
+    print("\n[X16] a dead primary hands over to a mirror")
+    from core.downloader import DownloadError  # noqa: F401 - keeps import parity
+
+    dead_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MissingHandler)
+    threading.Thread(target=dead_server.serve_forever, daemon=True).start()
+    payload = bytes(range(256)) * 64
+    good_server, good_url = start_server(payload)
+    dead_url = f"http://127.0.0.1:{dead_server.server_address[1]}/gone.bin"
+    workdir = tempfile.mkdtemp(prefix="idmgui-test-")
+    manager = None
+    try:
+        manager = TaskManager(os.path.join(workdir, "state"), concurrency=1)
+        manager.auto_retry_enabled = False
+        task = manager.add(dead_url, workdir, None, [good_url])
+        check("mirror recorded on the task", task.mirrors == [good_url], str(task.mirrors))
+        manager.resume(task.task_id)
+
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if manager.tasks()[0].state in (TaskState.COMPLETED, TaskState.FAILED):
+                break
+            time.sleep(0.05)
+        finished = manager.tasks()[0]
+        check("mirror finishes the job", finished.state == TaskState.COMPLETED,
+              f"{finished.state} {finished.error}")
+        check("mirror became the address", finished.url == good_url, finished.url)
+        check("the switch is visible in the row",
+              "备用地址" in finished.description, finished.description)
+        check("mirror list was consumed", finished.mirrors == [], str(finished.mirrors))
+        path = os.path.join(workdir, finished.file_name)
+        ok = os.path.exists(path) and open(path, "rb").read() == payload
+        check("bytes really came from the mirror", ok, path)
+
+        # Mirrors survive a save/reload cycle.
+        with open(os.path.join(workdir, "state", "tasks.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        check("mirrors are persisted", "mirrors" in saved["tasks"][0],
+              str(saved["tasks"][0].keys()))
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        dead_server.shutdown()
+        dead_server.server_close()
+        good_server.shutdown()
+        good_server.server_close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 class _OrderEngine:
     """Records the order tasks are started, then finishes instantly."""
 
@@ -2233,6 +2379,8 @@ def main() -> int:
     test_manager_auto_retry()
     test_manager_auto_retry_limits()
     test_priority_scheduling()
+    test_redirect_diagnostics()
+    test_mirror_fallback()
 
     print("\n" + "=" * 52)
     if FAILED:

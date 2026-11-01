@@ -67,6 +67,33 @@ class PermanentDownloadError(DownloadError):
     """A failure that retrying cannot fix, so it is reported immediately."""
 
 
+#: More hops than this and the address is a loop or a redirect farm.
+MAX_REDIRECTS = 10
+
+
+class RedirectTrace(urllib.request.HTTPRedirectHandler):
+    """Follow redirects while remembering every hop taken.
+
+    A dead link almost never answers "gone": it redirects to a parked domain or
+    a portal, and the client then fails with "connection reset", which reads
+    like a local network fault. Keeping the chain lets the failure say what
+    really happened.
+    """
+
+    def __init__(self, limit: int = MAX_REDIRECTS):
+        super().__init__()
+        self.hops: list = []
+        self.limit = limit
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if len(self.hops) >= self.limit:
+            raise PermanentDownloadError(
+                f"重定向次数过多（超过 {self.limit} 次），最后指向 {newurl}"
+            )
+        self.hops.append((code, newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class _RangeIgnored(Exception):
     """The server answered a ranged request with a full-body 200.
 
@@ -166,7 +193,10 @@ def _parse_socks(proxy: str):
 
 def build_opener(opts: DownloadOptions) -> urllib.request.OpenerDirector:
     """Build an opener carrying the configured proxy, headers, cookies and auth."""
-    handlers: list = []
+    # Supplying our own redirect handler replaces urllib's default one, so the
+    # hop list stays available on the opener for failure reporting.
+    trace = RedirectTrace()
+    handlers: list = [trace]
     if opts.username:
         # Basic auth is only attached when the URL actually challenges us, so
         # credentials are not leaked to unrelated hosts.
@@ -195,7 +225,45 @@ def build_opener(opts: DownloadOptions) -> urllib.request.OpenerDirector:
         if key.lower() in ("range", "content-length"):
             continue
         opener.addheaders.append((key, value))
+    opener.redirect_trace = trace
     return opener
+
+
+#-- 把「地址被跳走了」和「网络连不上」分开，避免死链被误判成故障 --#
+def describe_failure(url: str, trace, exc: BaseException) -> str:
+    """Explain a probe failure, naming the redirect when there was one.
+
+    ``http://host/file.zip`` that answers ``301 -> https://parked.example/`` is
+    a dead link, not a broken network. Saying so saves the user from chasing
+    their firewall.
+    """
+    detail = f"无法访问下载地址: {exc}"
+    hops = getattr(trace, "hops", None) or []
+    looped = "infinite loop" in str(exc).lower()
+    if not hops and not looped:
+        return detail
+    final_url = hops[-1][1] if hops else url
+    original = urllib.parse.urlparse(url)
+    final = urllib.parse.urlparse(final_url)
+    reasons = []
+    if (final.netloc or "").lower() != (original.netloc or "").lower():
+        reasons.append(f"被重定向到另一个站点 {final.netloc}")
+    if final.path in ("", "/") and original.path not in ("", "/"):
+        reasons.append("原文件名和路径在跳转中丢失")
+    text = detail
+    if reasons:
+        text += f"\n地址{'，'.join(reasons)}：源文件可能已不存在，或站点已停用。"
+    if looped:
+        text += "\n地址在自我循环重定向（通常是站点已失效或需要登录），已停止尝试。"
+    chain_urls = [url]
+    for _code, hop in hops:
+        if chain_urls[-1] != hop:
+            chain_urls.append(hop)
+    chain = " -> ".join(chain_urls)
+    text += f"\n跳转链：{chain}"
+    if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+        text += "\n对方证书无效（自签名证书），通常说明该地址已不是原来的站点。"
+    return text
 
 
 class _BasicAuthHandler(urllib.request.BaseHandler):
@@ -255,7 +323,9 @@ def probe(
             size = int(resp.headers.get("Content-Length") or 0)
             return size, False, validator, final_url, disposition
     except (urllib.error.URLError, OSError) as exc:
-        raise DownloadError(f"无法访问下载地址: {exc}") from exc
+        raise DownloadError(
+            describe_failure(url, getattr(opener, "redirect_trace", None), exc)
+        ) from exc
 
 
 #-- 只按路径分隔符取文件名，避免 Windows 把 "a:file.zip" 当成盘符+文件名 --#

@@ -47,6 +47,10 @@ class NewTaskDialog(QDialog):
         self.url_edit.setPlaceholderText(
             "输入下载地址 (http / https / ftp / m3u8 / mpd / YouTube 等视频页)"
         )
+        self.mirror_edit = QLineEdit()
+        self.mirror_edit.setPlaceholderText(
+            "备用地址，可留空；多个用空格或分号分隔，主地址失败时依次尝试"
+        )
         self.dir_edit = QLineEdit(_default_save_dir())
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("自动从地址识别，可修改")
@@ -60,6 +64,7 @@ class NewTaskDialog(QDialog):
 
         layout = QFormLayout(self)
         layout.addRow("地址(&U):", self.url_edit)
+        layout.addRow("备用地址(&M):", self.mirror_edit)
         layout.addRow("保存到(&S):", dir_row)
         layout.addRow("文件名(&F):", self.name_edit)
 
@@ -81,6 +86,11 @@ class NewTaskDialog(QDialog):
             self.dir_edit.text().strip() or _default_save_dir(),
             self.name_edit.text().strip(),
         )
+
+    #-- 解析备用地址框：空格、分号、逗号、换行都当分隔符 --#
+    def mirrors(self) -> list:
+        raw = self.mirror_edit.text().replace(";", " ").replace(",", " ")
+        return [part.strip() for part in raw.split() if part.strip()]
 
 
 class StreamTaskDialog(QDialog):

@@ -56,9 +56,9 @@ The engines are Qt-free, so they can be checked headlessly — real transfers
 against a local HTTP server, no network needed:
 
 ```bash
-python test_core.py    # 208 checks: HTTP, HLS, DASH, resume, tasks, settings
+python test_core.py    # 224 checks: HTTP, HLS, DASH, resume, tasks, settings
 python test_ftp.py     # 28 checks: FTP, driven by an in-process FTP server
-python test_gui.py     # 34 checks: window structure, on whichever Qt binding
+python test_gui.py     # 37 checks: window structure, on whichever Qt binding
 ```
 
 `test_core.py` covers formatting, filename derivation, HLS and DASH parsing,
@@ -121,6 +121,13 @@ cancellation, and resume (including rejecting a file whose MDTM changed).
 - Priority per task (highest / high / normal / low, from the right-click or
   `下载 -> 优先级` menu): when more tasks than free slots are waiting, the
   highest priority goes first instead of whoever was added first.
+- A dead link is diagnosed instead of blamed on the network: when a host
+  redirects to another site or drops the path, the error says so and shows the
+  hop chain; a redirect loop is named too.
+- Alternate addresses (`备用地址…` in the right-click menu, or the field in the
+  new-task dialog): transient trouble is retried on the same host first, then
+  the next mirror takes over. The other host's half file and checkpoint are
+  discarded first, so two sources are never spliced into one file.
 - Clipboard watcher (off by default, `查看 -> 监听剪贴板`): a copied file link,
   playlist or video page offers a one-click download. It ignores ordinary web
   pages and never pops up while the window is in the background.

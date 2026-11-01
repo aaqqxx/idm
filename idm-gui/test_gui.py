@@ -171,6 +171,15 @@ def main() -> int:
     check("options dialog shows the switch",
           clip_dialog.clipboard_value() is True, "checkbox ignored the setting")
 
+    print("\n[9] alternate addresses are reachable from the dialog")
+    new_task = NewTaskDialog(None)
+    new_task.mirror_edit.setText("http://a.test/1.zip; http://b.test/1.zip")
+    check("mirror field parses separators",
+          new_task.mirrors() == ["http://a.test/1.zip", "http://b.test/1.zip"],
+          str(new_task.mirrors()))
+    check("mirror field starts empty", NewTaskDialog(None).mirrors() == [], "not empty")
+    check("right-click can edit mirrors", callable(w.edit_mirrors), "missing slot")
+
     w.manager.shutdown()
     w.close()
 
