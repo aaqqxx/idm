@@ -1,15 +1,21 @@
-*{
-    padding: 0;
-    margin: 0;
-    box-sizing: border-box;
-  }
-  
-  a {
-    text-decoration: none;
-    color: inherit;
-  }
-  
-  body{
-    font-family: "Lato", sans-serif;
-    overflow: hidden;
-  }
+* {
+  padding: 0;
+  margin: 0;
+  box-sizing: border-box;
+}
+
+a {
+  text-decoration: none;
+  color: inherit;
+}
+
+body {
+  font-family: "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  background: #0b1220;
+  color: #e7eef8;
+  overflow: hidden;
+}
+
+button, textarea, input {
+  font: inherit;
+}

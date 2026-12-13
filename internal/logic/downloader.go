@@ -35,12 +35,14 @@ func NewHTTPDownloader(
 	downloadConfig configs.Download,
 	fileClient file.Client,
 	logger *zap.Logger,
+	onProgress func(download.Progress),
 ) (Downloader, error) {
 	return &httpDownloader{
-		url:    url,
-		cfg:    downloadConfig,
-		files:  fileClient,
-		logger: logger,
+		url:        url,
+		cfg:        downloadConfig,
+		files:      fileClient,
+		logger:     logger,
+		onProgress: onProgress,
 	}, nil
 }
 
@@ -49,10 +51,11 @@ func NewFTPDownloader() (Downloader, error) {
 }
 
 type httpDownloader struct {
-	url    string
-	cfg    configs.Download
-	files  file.Client
-	logger *zap.Logger
+	url        string
+	cfg        configs.Download
+	files      file.Client
+	logger     *zap.Logger
+	onProgress func(download.Progress)
 }
 
 // Download implements Downloader.
@@ -100,6 +103,9 @@ func (h *httpDownloader) Download(ctx context.Context, fileName string) (map[str
 			return h.files.Sink(ctx, fileName)
 		},
 		Progress: func(p download.Progress) {
+			if h.onProgress != nil {
+				h.onProgress(p)
+			}
 			now := time.Now()
 			if now.Sub(lastLog) < 5*time.Second && p.Completed != p.Total {
 				return
