@@ -1,115 +1,370 @@
-import { useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import "./homePage.scss";
 import { AuthContext } from "../../context/AuthContext";
 import idmServiceApi from "../../lib/api";
+import { IdmCreateDownloadTaskRequest } from "../../api/src";
+
+const FILTERS = [
+  { id: "all", label: "全部" },
+  { id: "active", label: "进行中" },
+  { id: "done", label: "已完成" },
+  { id: "failed", label: "失败" },
+];
+
+function parseMeta(task) {
+  try {
+    const meta = JSON.parse(task.metadata || "{}");
+    return meta && typeof meta === "object" ? meta : {};
+  } catch {
+    return {};
+  }
+}
+
+function displayName(task, meta) {
+  if (typeof meta["remote-name"] === "string" && meta["remote-name"]) {
+    return meta["remote-name"];
+  }
+  try {
+    const base = new URL(task.url).pathname.split("/").filter(Boolean).pop();
+    return decodeURIComponent(base || task.url);
+  } catch {
+    return task.url;
+  }
+}
+
+function formatBytes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let size = n / 1024;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size.toFixed(size >= 10 ? 0 : 1)} ${units[unit]}`;
+}
+
+function formatSpeed(bps) {
+  const n = Number(bps);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  return `${formatBytes(n)}/s`;
+}
+
+function formatEta(seconds) {
+  const n = Number(seconds);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 60) return `${Math.ceil(n)} 秒`;
+  const minutes = Math.floor(n / 60);
+  const rest = Math.ceil(n % 60);
+  if (minutes < 60) return `${minutes} 分 ${rest} 秒`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+function statusOf(task) {
+  return task.downloadStatus || "Pending";
+}
+
+function matchesFilter(task, filter) {
+  const status = statusOf(task);
+  if (filter === "active") return status === "Pending" || status === "Downloading";
+  if (filter === "done") return status === "Success";
+  if (filter === "failed") return status === "Failed";
+  return true;
+}
+
+function percentOf(task, meta) {
+  if (statusOf(task) === "Success") return 100;
+  const pct = Number(meta.percent);
+  if (Number.isFinite(pct)) return Math.max(0, Math.min(100, pct));
+  const total = Number(meta.total);
+  const completed = Number(meta.completed);
+  if (total > 0 && Number.isFinite(completed)) {
+    return Math.max(0, Math.min(100, (completed / total) * 100));
+  }
+  return 0;
+}
+
+function splitUrls(raw) {
+  const seen = new Set();
+  const urls = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const url = line.trim();
+    if (!url || url.startsWith("#") || seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
+  }
+  return urls.slice(0, 20);
+}
 
 function HomePage() {
   const { currentUser } = useContext(AuthContext);
-
   const [downloadTaskList, setDownloadTaskList] = useState([]);
-  const [page, setPage] = useState(1);
-  const [limit, setLimit] = useState(10);
   const [totalDownloadTaskCount, setTotalDownloadTaskCount] = useState(0);
+  const [filter, setFilter] = useState("all");
+  const [open, setOpen] = useState(false);
+  const [urls, setUrls] = useState("");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  const loadTasks = useCallback(() => {
+    idmServiceApi.idmServiceGetDownloadTaskList(
+      { offset: 0, limit: 50 },
+      (err, data) => {
+        if (err != null || !data) return;
+        setDownloadTaskList(data.downloadTaskList || []);
+        setTotalDownloadTaskCount(Number(data.totalDownloadTaskCount) || 0);
+      }
+    );
+  }, []);
 
   useEffect(() => {
-    if (currentUser) {
-      getDownloadTaskList();
+    if (!currentUser) return undefined;
+    loadTasks();
+    const timer = window.setInterval(loadTasks, 1500);
+    return () => window.clearInterval(timer);
+  }, [currentUser, loadTasks]);
+
+  useEffect(() => {
+    const openDialog = () => setOpen(true);
+    window.addEventListener("idm-new-download", openDialog);
+    return () => window.removeEventListener("idm-new-download", openDialog);
+  }, []);
+
+  const visible = useMemo(
+    () => downloadTaskList.filter((task) => matchesFilter(task, filter)),
+    [downloadTaskList, filter]
+  );
+
+  const stats = useMemo(() => {
+    let speed = 0;
+    let active = 0;
+    let done = 0;
+    let failed = 0;
+    for (const task of downloadTaskList) {
+      const status = statusOf(task);
+      if (status === "Downloading") {
+        active += 1;
+        speed += Number(parseMeta(task)["speed-bps"]) || 0;
+      } else if (status === "Pending") {
+        active += 1;
+      } else if (status === "Success") {
+        done += 1;
+      } else if (status === "Failed") {
+        failed += 1;
+      }
     }
-  }, [page]);
+    return { speed, active, done, failed };
+  }, [downloadTaskList]);
 
-  async function getDownloadTaskList() {
-    try {
-      idmServiceApi.idmServiceGetDownloadTaskList(
-        {
-          offset: (page - 1) * limit,
-          limit: limit,
-        },
-        (err, data, response) => {
-          if (err != null) {
-            console.log(err);
-          } else {
-            setDownloadTaskList([...data.downloadTaskList]);
-            setTotalDownloadTaskCount(data.totalDownloadTaskCount);
-          }
-        }
-      );
-    } catch (err) {
-      console.log(err);
+  function createOne(url) {
+    return new Promise((resolve) => {
+      const request = new IdmCreateDownloadTaskRequest();
+      request.downloadType = "HTTP";
+      request.url = url;
+      idmServiceApi.idmServiceCreateDownloadTask(request, (err) => {
+        resolve(err ? err : null);
+      });
+    });
+  }
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    const batch = splitUrls(urls);
+    if (batch.length === 0) {
+      setError(true);
+      setMessage("请每行粘贴一个 http 或 https 链接。");
+      return;
     }
-  }
-
-  function loadNextPage() {
-    setPage(page + 1);
-  }
-
-  function loadPreviousPage() {
-    setPage(page - 1);
-  }
-
-  async function handleDownloadFile(task) {
-    
-    try {
-      const request = idmServiceApi.idmServiceGetDownloadTaskFile(
-        task.id,
-        (err, data, response) => {
-          console.log(err);
-          console.log(atob(data.result.data));
-          console.log(response);
-
-          const blob = new Blob([atob(data.result.data)]); // Create a Blob object
-
-          // Create an <a> element to trigger the download
-          const link = document.createElement("a");
-          link.href = window.URL.createObjectURL(blob);
-          link.download = "download";
-          link.click();
-        }
-      );
-      console.log(request);
-    } catch (err) {
-      console.error("Error downloading file:", err);
+    setSubmitting(true);
+    setError(false);
+    setMessage("");
+    let created = 0;
+    const failures = [];
+    for (const url of batch) {
+      const err = await createOne(url);
+      if (err) failures.push(url);
+      else created += 1;
     }
+    setSubmitting(false);
+    loadTasks();
+    if (failures.length === 0) {
+      setUrls("");
+      setError(false);
+      setMessage(`已加入 ${created} 个下载。`);
+      window.setTimeout(() => setOpen(false), 600);
+      return;
+    }
+    setError(true);
+    setMessage(`成功 ${created} 个，失败 ${failures.length} 个。请检查链接是否完整。`);
   }
 
-  const currentPage = page;
-  const totalPages = Math.ceil(totalDownloadTaskCount / limit);
+  function retryTask(task) {
+    idmServiceApi.idmServiceUpdateDownloadTask(
+      task.id,
+      { downloadStatus: "Pending" },
+      () => loadTasks()
+    );
+  }
+
+  function deleteTask(task) {
+    const meta = parseMeta(task);
+    const name = displayName(task, meta);
+    if (!window.confirm(`删除「${name}」？已下载的文件会从列表中移除。`)) return;
+    idmServiceApi.idmServiceDeleteDownloadTask(task.id, () => loadTasks());
+  }
+
+  function saveTask(task) {
+    const link = document.createElement("a");
+    link.href = `/api/v1/tasks/${task.id}/content`;
+    link.download = displayName(task, parseMeta(task));
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+
+  if (!currentUser) {
+    return (
+      <div className="homePage">
+        <section className="hero">
+          <p className="eyebrow">分段下载 · 断点续传 · 批量链接</p>
+          <h1>把链接交给下载台</h1>
+          <p className="lead">
+            多连接切分、失败自动重试、完成后一键保存。登录后即可把一组链接排进队列。
+          </p>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="homePage">
-      {currentUser ? (
-        <>
-          {/* Render download task list here */}
-          <ul>
-            {downloadTaskList.map((task) => (
-              <li key={task.id}>
-                <div>ID: {task.id}</div>
-                <div>URL: {task.url}</div>
-                <div>Status: {task.downloadStatus}</div>
-                {/* Render other properties of IdmDownloadTask */}
-                <button onClick={() => handleDownloadFile(task)}>
-                  Get Downloaded File
-                </button>
-              </li>
-            ))}
-          </ul>
-          {/* Previous Page button */}
-          {page > 1 && (
-            <button onClick={loadPreviousPage}>Load Previous Page</button>
-          )}
-          {/* Load More button */}
-          {page < totalPages && (
-            <button onClick={loadNextPage}>Load Next Page</button>
-          )}
-          {/* Display current page and total pages */}
-          <div>
-            Current Page: {currentPage} / Total Pages: {totalPages}
-          </div>
-        </>
+      <header className="toolbar">
+        <div>
+          <h1>下载队列</h1>
+          <p>{totalDownloadTaskCount} 个任务 · 当前速度 {formatSpeed(stats.speed)}</p>
+        </div>
+        <button type="button" className="primary" onClick={() => setOpen(true)}>
+          新建下载
+        </button>
+      </header>
+
+      <section className="stats" aria-label="队列概览">
+        <div>
+          <span>进行中</span>
+          <strong>{stats.active}</strong>
+        </div>
+        <div>
+          <span>已完成</span>
+          <strong>{stats.done}</strong>
+        </div>
+        <div>
+          <span>失败</span>
+          <strong>{stats.failed}</strong>
+        </div>
+      </section>
+
+      <div className="filters" role="tablist">
+        {FILTERS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={filter === item.id}
+            className={filter === item.id ? "active" : ""}
+            onClick={() => setFilter(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {visible.length === 0 ? (
+        <p className="empty">这个分类里还没有任务。</p>
       ) : (
-        <></>
+        <ul className="tasks">
+          {visible.map((task) => {
+            const meta = parseMeta(task);
+            const status = statusOf(task);
+            const pct = percentOf(task, meta);
+            const eta = formatEta(meta["eta-seconds"]);
+            return (
+              <li key={task.id} className={`task status-${status}`}>
+                <div className="taskMain">
+                  <div className="taskTitle">
+                    <strong>{displayName(task, meta)}</strong>
+                    <span className={`badge badge-${status}`}>{statusLabel(status)}</span>
+                  </div>
+                  <p className="url" title={task.url}>{task.url}</p>
+                  <div className="bar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} role="progressbar">
+                    <span style={{ width: `${pct}%` }} />
+                  </div>
+                  <div className="meta">
+                    <span>{Math.round(pct)}%</span>
+                    <span>
+                      {formatBytes(meta.completed || (status === "Success" ? meta.size : 0))}
+                      {meta.total || meta.size ? ` / ${formatBytes(meta.total || meta.size)}` : ""}
+                    </span>
+                    {status === "Downloading" && <span>{formatSpeed(meta["speed-bps"])}</span>}
+                    {status === "Downloading" && eta && <span>剩余 {eta}</span>}
+                    {meta.active ? <span>{meta.active} 连接</span> : null}
+                    {meta.segments ? <span>{meta.segments} 分段</span> : null}
+                    {meta.error ? <span className="errorText">{String(meta.error)}</span> : null}
+                  </div>
+                </div>
+                <div className="actions">
+                  {status === "Success" && (
+                    <button type="button" onClick={() => saveTask(task)}>保存文件</button>
+                  )}
+                  {status === "Failed" && (
+                    <button type="button" onClick={() => retryTask(task)}>重试</button>
+                  )}
+                  <button type="button" className="ghost" onClick={() => deleteTask(task)}>删除</button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {open && (
+        <div className="modalBackdrop" onClick={() => setOpen(false)}>
+          <form
+            className="modal"
+            onClick={(event) => event.stopPropagation()}
+            onSubmit={handleSubmit}
+          >
+            <h2>新建下载</h2>
+            <p>每行一个链接，一次最多 20 个。只接受 http 和 https。</p>
+            <textarea
+              value={urls}
+              onChange={(event) => setUrls(event.target.value)}
+              placeholder={"https://example.com/file.zip\nhttps://example.com/other.iso"}
+              rows={8}
+              required
+            />
+            {message && <div className={error ? "errorText" : "okText"}>{message}</div>}
+            <div className="modalActions">
+              <button type="button" className="ghost" onClick={() => setOpen(false)}>取消</button>
+              <button type="submit" className="primary" disabled={submitting}>
+                {submitting ? "正在加入…" : "开始下载"}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );
+}
+
+function statusLabel(status) {
+  if (status === "Downloading") return "下载中";
+  if (status === "Success") return "完成";
+  if (status === "Failed") return "失败";
+  if (status === "Pending") return "排队";
+  return status;
 }
 
 export default HomePage;

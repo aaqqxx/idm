@@ -30,7 +30,7 @@ function Login() {
     try {
       idmServiceApi.idmServiceCreateSession(request, (err, data, response) => {
         if (err != null) {
-          setError("wrong username or password");
+          setError("账号或密码不正确");
         } else {
           updateUser(data.account);
 
@@ -48,24 +48,26 @@ function Login() {
     <div className="login">
       <div className="formContainer">
         <form onSubmit={handleFormSubmit}>
-          <h1>Welcome back</h1>
+          <h1>欢迎回来</h1>
           <input
             name="accountName"
             required
-            minLength={3}
-            maxLength={20}
+            minLength={6}
+            maxLength={32}
             type="text"
-            placeholder="Account Name"
+            placeholder="账号"
           />
           <input
             name="password"
             type="password"
             required
-            placeholder="Password"
+            minLength={6}
+            maxLength={32}
+            placeholder="密码"
           />
-          <button disabled={isLoading}>Login</button>
+          <button disabled={isLoading}>登录</button>
           {error && <span>{error}</span>}
-          <Link to="/register">{"Don't"} you have an account?</Link>
+          <Link to="/register">还没有账号？</Link>
         </form>
       </div>
     </div>
