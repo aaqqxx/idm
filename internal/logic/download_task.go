@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
+	"time"
 
 	"github.com/gammazero/workerpool"
 	"github.com/maxuanquang/idm/internal/configs"
 	"github.com/maxuanquang/idm/internal/dataaccess/database"
 	"github.com/maxuanquang/idm/internal/dataaccess/file"
 	"github.com/maxuanquang/idm/internal/dataaccess/mq/producer"
+	"github.com/maxuanquang/idm/internal/download"
 	"github.com/maxuanquang/idm/internal/generated/grpc/idm"
 	"github.com/maxuanquang/idm/internal/utils"
 	"go.uber.org/zap"
@@ -75,7 +78,9 @@ type GetDownloadTaskFileInput struct {
 }
 
 type GetDownloadTaskFileOutput struct {
-	Reader io.ReadCloser
+	Reader      io.ReadCloser
+	FileName    string
+	ContentType string
 }
 
 type DownloadTaskLogic interface {
@@ -274,9 +279,18 @@ func (d *downloadTaskLogic) UpdateDownloadTask(ctx context.Context, in UpdateDow
 			return err
 		}
 
-		updatedTask, err = d.downloadTaskDataAccessor.GetDownloadTaskForUpdate(ctx, in.DownloadTaskID)
+		updatedTask, err = d.downloadTaskDataAccessor.WithDatabaseTransaction(tx).GetDownloadTaskForUpdate(ctx, in.DownloadTaskID)
 		if err != nil {
 			return err
+		}
+
+		// A retry should start immediately, the same way a newly created task does,
+		// instead of waiting for the pending-task cron.
+		if in.DownloadStatus == uint16(idm.DownloadStatus_Pending) &&
+			downloadTask.DownloadStatus == uint16(idm.DownloadStatus_Failed) {
+			if err = d.downloadTaskCreatedProducer.Produce(ctx, in.DownloadTaskID); err != nil {
+				return err
+			}
 		}
 
 		return nil
@@ -349,23 +363,64 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 	// Create downloader
 	var downloader Downloader
 
+	fileName := fmt.Sprintf("%d", downloadTask.DownloadTaskID)
+	var (
+		progressMu      sync.Mutex
+		progressStopped bool
+		lastProgress    time.Time
+	)
+	onProgress := func(p download.Progress) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		if progressStopped {
+			return
+		}
+		// The first sample has no rate yet. Skip it so the queue does not
+		// sit on a 0 B/s reading, unless the transfer stays quiet.
+		if p.BytesPerS == 0 && lastProgress.IsZero() {
+			lastProgress = time.Now()
+			return
+		}
+		if time.Since(lastProgress) < 400*time.Millisecond {
+			return
+		}
+		lastProgress = time.Now()
+		blob, marshalErr := json.Marshal(progressSnapshot(p))
+		if marshalErr != nil {
+			return
+		}
+		if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, downloadTask.DownloadTaskID, uint16(idm.DownloadStatus_Downloading), string(blob)); updateErr != nil {
+			logger.With(zap.Error(updateErr)).Warn("failed to persist download progress")
+		}
+	}
+	stopProgress := func() {
+		progressMu.Lock()
+		progressStopped = true
+		progressMu.Unlock()
+	}
+
 	switch downloadTask.DownloadType {
 	case uint16(idm.DownloadType_HTTP):
-		downloader, err = NewHTTPDownloader(downloadTask.DownloadURL, d.downloadConfig, d.fileClient, d.logger)
+		downloader, err = NewHTTPDownloader(downloadTask.DownloadURL, d.downloadConfig, d.fileClient, d.logger, onProgress)
 		if err != nil {
 			logger.With(zap.Error(err)).Error("can not create http downloader")
 			return err
 		}
 	default:
-		logger.With(zap.Error(err)).Error("download type not supported")
-		return err
+		logger.Error("download type not supported")
+		return fmt.Errorf("download type %d not supported", downloadTask.DownloadType)
 	}
 
-	fileName := fmt.Sprintf("%d", downloadTask.DownloadTaskID)
-
 	metadata, err := downloader.Download(ctx, fileName)
+	stopProgress()
 	if err != nil {
 		logger.With(zap.Error(err)).Error("filed to download file")
+		failMeta, marshalErr := json.Marshal(map[string]any{"error": err.Error(), "file-name": fileName})
+		if marshalErr == nil {
+			if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, downloadTask.DownloadTaskID, uint16(idm.DownloadStatus_Failed), string(failMeta)); updateErr != nil {
+				logger.With(zap.Error(updateErr)).Error("failed to update download task status to failed")
+			}
+		}
 		return err
 	}
 
@@ -489,14 +544,23 @@ func (d *downloadTaskLogic) GetDownloadTaskFile(ctx context.Context, in GetDownl
 		logger.Error("file name not found in metadata")
 		return GetDownloadTaskFileOutput{}, ErrDownloadTaskNotCompleted
 	}
+	storedName, _ := fileName.(string)
 
-	readCloser, err := d.fileClient.Read(ctx, fileName.(string))
+	readCloser, err := d.fileClient.Read(ctx, storedName)
 	if err != nil {
 		logger.With(zap.Error(err)).Error("failed to read file")
 		return GetDownloadTaskFileOutput{}, err
 	}
 
+	displayName := storedName
+	if remote, ok := downloadTaskMetadata[MetadataKeyRemoteName].(string); ok && remote != "" {
+		displayName = remote
+	}
+	contentType, _ := downloadTaskMetadata[HTTPMetadataKeyContentType].(string)
+
 	return GetDownloadTaskFileOutput{
-		Reader: readCloser,
+		Reader:      readCloser,
+		FileName:    displayName,
+		ContentType: contentType,
 	}, nil
 }

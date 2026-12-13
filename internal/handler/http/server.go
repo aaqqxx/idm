@@ -15,6 +15,7 @@ import (
 	grpcHandler "github.com/maxuanquang/idm/internal/handler/grpc"
 	"github.com/maxuanquang/idm/internal/handler/http/middlewares"
 	"github.com/maxuanquang/idm/internal/handler/http/servemuxoption"
+	"github.com/maxuanquang/idm/internal/logic"
 )
 
 const (
@@ -31,6 +32,7 @@ func NewServer(
 	authConfig configs.Auth,
 	spaHandler SPAHandler,
 	logger *zap.Logger,
+	tasks logic.DownloadTaskLogic,
 ) Server {
 	return &server{
 		httpConfig: httpConfig,
@@ -38,6 +40,7 @@ func NewServer(
 		authConfig: authConfig,
 		spaHandler: spaHandler,
 		logger:     logger,
+		tasks:      tasks,
 	}
 }
 
@@ -47,6 +50,7 @@ type server struct {
 	authConfig configs.Auth
 	spaHandler SPAHandler
 	logger     *zap.Logger
+	tasks      logic.DownloadTaskLogic
 }
 
 func (s *server) Start(ctx context.Context) error {
@@ -68,6 +72,7 @@ func (s *server) Start(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	mux.Handle("/", s.spaHandler)
+	mux.HandleFunc("GET /api/v1/tasks/{download_task_id}/content", s.serveTaskContent)
 	mux.Handle("/api/", gwMux)
 
 	fmt.Printf("http server is running on %s\n", s.httpConfig.Address)

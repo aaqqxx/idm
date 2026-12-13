@@ -112,7 +112,7 @@ func InitializeStandaloneServer(configFilePath configs.ConfigFilePath) (app.Stan
 	server := grpc.NewServer(configsGRPC, idmServiceServer)
 	configsHTTP := config.HTTP
 	spaHandler := http.NewSPAHandler(logger)
-	httpServer := http.NewServer(configsHTTP, configsGRPC, auth, spaHandler, logger)
+	httpServer := http.NewServer(configsHTTP, configsGRPC, auth, spaHandler, logger, downloadTaskLogic)
 	downloadTaskCreatedHandler, err := consumer.NewDownloadTaskCreatedHandler(downloadTaskLogic, logger)
 	if err != nil {
 		cleanup2()
