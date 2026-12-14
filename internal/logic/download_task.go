@@ -3,9 +3,11 @@ package logic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gammazero/workerpool"
@@ -32,9 +34,11 @@ var (
 )
 
 type CreateDownloadTaskInput struct {
-	Token string
-	Type  idm.DownloadType
-	URL   string
+	Token             string
+	Type              idm.DownloadType
+	URL               string
+	MaxConnections    int
+	MaxBytesPerSecond int64
 }
 
 type CreateDownloadTaskOutput struct {
@@ -92,8 +96,22 @@ type DownloadTaskLogic interface {
 
 	ExecuteDownloadTask(ctx context.Context, in ExecuteDownloadTaskInput) error
 	ExecuteAllPendingDownloadTask(ctx context.Context) error
+	PauseDownloadTask(ctx context.Context, in PauseDownloadTaskInput) error
+	RecoverInterruptedDownloads(ctx context.Context) error
 
 	GetDownloadTaskFile(ctx context.Context, in GetDownloadTaskFileInput) (GetDownloadTaskFileOutput, error)
+}
+
+type PauseDownloadTaskInput struct {
+	Token          string
+	DownloadTaskID uint64
+}
+
+// runHandle is the in-flight transfer for one task. Pause flips the flag
+// before cancelling so the worker records Paused instead of Failed.
+type runHandle struct {
+	cancel context.CancelFunc
+	paused atomic.Bool
 }
 
 func NewDownloadTaskLogic(
@@ -130,6 +148,7 @@ type downloadTaskLogic struct {
 	logger                      *zap.Logger
 	cronConfig                  configs.Cron
 	downloadConfig              configs.Download
+	runs                        sync.Map
 }
 
 // CreateDownloadTask implements DownloadTaskLogic.
@@ -142,6 +161,16 @@ func (d *downloadTaskLogic) CreateDownloadTask(ctx context.Context, in CreateDow
 		return CreateDownloadTaskOutput{}, status.Error(codes.Unauthenticated, "authentication token is invalid")
 	}
 
+	if in.MaxConnections < 0 {
+		in.MaxConnections = 0
+	}
+	if hard := d.downloadConfig.Engine.Normalize().HardCap; hard > 0 && in.MaxConnections > hard {
+		in.MaxConnections = hard
+	}
+	if in.MaxBytesPerSecond < 0 {
+		in.MaxBytesPerSecond = 0
+	}
+
 	account, err := d.accountDataAccessor.GetAccountByID(ctx, accountID)
 	if err != nil {
 		logger.With(zap.Error(err)).Error("failed to get account from database")
@@ -152,12 +181,13 @@ func (d *downloadTaskLogic) CreateDownloadTask(ctx context.Context, in CreateDow
 	txErr := d.database.Transaction(func(tx *gorm.DB) error {
 		var err error
 
+		opt := taskOptions{MaxConnections: in.MaxConnections, MaxBytesPerSecond: in.MaxBytesPerSecond}
 		createdDownloadTask, err = d.downloadTaskDataAccessor.WithDatabaseTransaction(tx).CreateDownloadTask(ctx, database.DownloadTask{
 			OfAccountID:    accountID,
 			DownloadType:   uint16(in.Type),
 			DownloadURL:    in.URL,
 			DownloadStatus: uint16(idm.DownloadStatus_Pending),
-			Metadata:       "{}",
+			Metadata:       opt.metadataJSON(),
 		})
 		if err != nil {
 			logger.With(zap.Error(err)).Error("failed to create download task")
@@ -286,8 +316,9 @@ func (d *downloadTaskLogic) UpdateDownloadTask(ctx context.Context, in UpdateDow
 
 		// A retry should start immediately, the same way a newly created task does,
 		// instead of waiting for the pending-task cron.
-		if in.DownloadStatus == uint16(idm.DownloadStatus_Pending) &&
-			downloadTask.DownloadStatus == uint16(idm.DownloadStatus_Failed) {
+		resumable := downloadTask.DownloadStatus == uint16(idm.DownloadStatus_Failed) ||
+			downloadTask.DownloadStatus == DownloadStatusPaused
+		if in.DownloadStatus == uint16(idm.DownloadStatus_Pending) && resumable {
 			if err = d.downloadTaskCreatedProducer.Produce(ctx, in.DownloadTaskID); err != nil {
 				return err
 			}
@@ -341,12 +372,80 @@ func (d *downloadTaskLogic) DeleteDownloadTask(ctx context.Context, in DeleteDow
 		return status.Error(codes.PermissionDenied, "user do not have permission to delete download task")
 	}
 
+	if handle, ok := d.runs.Load(in.DownloadTaskID); ok {
+		handle.(*runHandle).cancel()
+	}
+
 	err = d.downloadTaskDataAccessor.DeleteDownloadTask(ctx, in.DownloadTaskID)
 	if err != nil {
 		logger.With(zap.Error(err)).Error("failed to delete download task")
 		return status.Error(codes.Internal, "failed to delete download task")
 	}
 
+	return nil
+}
+
+// PauseDownloadTask stops an in-flight transfer and keeps its partial file
+// so a later resume can continue. A task that is only queued is marked paused
+// before a worker claims it.
+func (d *downloadTaskLogic) PauseDownloadTask(ctx context.Context, in PauseDownloadTaskInput) error {
+	logger := utils.LoggerWithContext(ctx, d.logger).With(zap.Uint64("download_task_id", in.DownloadTaskID))
+
+	accountID, _, err := d.tokenLogic.GetAccountIDAndExpireTime(ctx, in.Token)
+	if err != nil {
+		return status.Error(codes.Unauthenticated, "authentication token is invalid")
+	}
+	downloadTask, err := d.downloadTaskDataAccessor.GetDownloadTask(ctx, in.DownloadTaskID)
+	if err != nil {
+		return status.Error(codes.NotFound, "download task not found")
+	}
+	if accountID != downloadTask.OfAccountID {
+		return status.Error(codes.PermissionDenied, "user do not have permission to pause download task")
+	}
+	if downloadTask.DownloadStatus == uint16(idm.DownloadStatus_Success) {
+		return status.Error(codes.FailedPrecondition, "completed download cannot be paused")
+	}
+	if downloadTask.DownloadStatus == DownloadStatusPaused {
+		return nil
+	}
+
+	if handle, ok := d.runs.Load(in.DownloadTaskID); ok {
+		run := handle.(*runHandle)
+		run.paused.Store(true)
+		run.cancel()
+		return nil
+	}
+
+	if err = d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, in.DownloadTaskID, DownloadStatusPaused, ""); err != nil {
+		logger.With(zap.Error(err)).Error("failed to pause download task")
+		return status.Error(codes.Internal, "failed to pause download task")
+	}
+	return nil
+}
+
+// RecoverInterruptedDownloads requeues transfers that were still marked
+// downloading when this process started. Their partial files and checkpoints
+// stay on disk, so the next run continues instead of starting over.
+func (d *downloadTaskLogic) RecoverInterruptedDownloads(ctx context.Context) error {
+	ids, err := d.downloadTaskDataAccessor.GetDownloadTaskIDsByStatus(ctx, uint16(idm.DownloadStatus_Downloading))
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, running := d.runs.Load(id); running {
+			continue
+		}
+		if err = d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, id, uint16(idm.DownloadStatus_Pending), ""); err != nil {
+			d.logger.With(zap.Uint64("download_task_id", id), zap.Error(err)).Error("failed to requeue interrupted download")
+			continue
+		}
+		if err = d.downloadTaskCreatedProducer.Produce(ctx, id); err != nil {
+			d.logger.With(zap.Uint64("download_task_id", id), zap.Error(err)).Error("failed to publish recovered download")
+		}
+	}
+	if len(ids) > 0 {
+		d.logger.With(zap.Int("count", len(ids))).Info("requeued interrupted downloads")
+	}
 	return nil
 }
 
@@ -360,8 +459,27 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 		return err
 	}
 
-	// Create downloader
-	var downloader Downloader
+	opt := taskOptionsFromMetadata(downloadTask.Metadata)
+	cfg := d.downloadConfig
+	eng := cfg.Engine.Normalize()
+	if opt.MaxConnections > 0 {
+		eng.MaxConnections = opt.MaxConnections
+		if eng.HardCap > 0 && eng.MaxConnections > eng.HardCap {
+			eng.MaxConnections = eng.HardCap
+		}
+	}
+	if opt.MaxBytesPerSecond > 0 {
+		eng.MaxBytesPerSecond = opt.MaxBytesPerSecond
+	}
+	cfg.Engine = eng
+
+	runCtx, cancel := context.WithCancel(ctx)
+	handle := &runHandle{cancel: cancel}
+	d.runs.Store(downloadTask.DownloadTaskID, handle)
+	defer func() {
+		cancel()
+		d.runs.Delete(downloadTask.DownloadTaskID)
+	}()
 
 	fileName := fmt.Sprintf("%d", downloadTask.DownloadTaskID)
 	var (
@@ -372,7 +490,7 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 	onProgress := func(p download.Progress) {
 		progressMu.Lock()
 		defer progressMu.Unlock()
-		if progressStopped {
+		if progressStopped || handle.paused.Load() {
 			return
 		}
 		// The first sample has no rate yet. Skip it so the queue does not
@@ -385,11 +503,11 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 			return
 		}
 		lastProgress = time.Now()
-		blob, marshalErr := json.Marshal(progressSnapshot(p))
+		blob, marshalErr := snapshotMetadata(progressSnapshot(p), opt)
 		if marshalErr != nil {
 			return
 		}
-		if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, downloadTask.DownloadTaskID, uint16(idm.DownloadStatus_Downloading), string(blob)); updateErr != nil {
+		if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, downloadTask.DownloadTaskID, uint16(idm.DownloadStatus_Downloading), blob); updateErr != nil {
 			logger.With(zap.Error(updateErr)).Warn("failed to persist download progress")
 		}
 	}
@@ -399,9 +517,10 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 		progressMu.Unlock()
 	}
 
+	var downloader Downloader
 	switch downloadTask.DownloadType {
 	case uint16(idm.DownloadType_HTTP):
-		downloader, err = NewHTTPDownloader(downloadTask.DownloadURL, d.downloadConfig, d.fileClient, d.logger, onProgress)
+		downloader, err = NewHTTPDownloader(downloadTask.DownloadURL, cfg, d.fileClient, d.logger, onProgress)
 		if err != nil {
 			logger.With(zap.Error(err)).Error("can not create http downloader")
 			return err
@@ -411,20 +530,35 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 		return fmt.Errorf("download type %d not supported", downloadTask.DownloadType)
 	}
 
-	metadata, err := downloader.Download(ctx, fileName)
+	metadata, err := downloader.Download(runCtx, fileName)
 	stopProgress()
 	if err != nil {
-		logger.With(zap.Error(err)).Error("filed to download file")
-		failMeta, marshalErr := json.Marshal(map[string]any{"error": err.Error(), "file-name": fileName})
-		if marshalErr == nil {
-			if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, downloadTask.DownloadTaskID, uint16(idm.DownloadStatus_Failed), string(failMeta)); updateErr != nil {
-				logger.With(zap.Error(updateErr)).Error("failed to update download task status to failed")
+		if handle.paused.Load() {
+			if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, downloadTask.DownloadTaskID, DownloadStatusPaused, ""); updateErr != nil {
+				logger.With(zap.Error(updateErr)).Error("failed to mark download task paused")
+				return updateErr
 			}
+			logger.Info("download task paused")
+			return nil
+		}
+		if errors.Is(err, context.Canceled) {
+			logger.Info("download task interrupted")
+			return err
+		}
+		logger.With(zap.Error(err)).Error("filed to download file")
+		current, readErr := d.downloadTaskDataAccessor.GetDownloadTask(ctx, downloadTask.DownloadTaskID)
+		base := downloadTask.Metadata
+		if readErr == nil {
+			base = current.Metadata
+		}
+		failMeta := mergeMetadata(base, map[string]any{"error": err.Error(), "file-name": fileName})
+		if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(ctx, downloadTask.DownloadTaskID, uint16(idm.DownloadStatus_Failed), failMeta); updateErr != nil {
+			logger.With(zap.Error(updateErr)).Error("failed to update download task status to failed")
 		}
 		return err
 	}
 
-	// Update donwloadTask in database
+	stampOptions(metadata, opt)
 	jsonMetadata, err := json.Marshal(metadata)
 	if err != nil {
 		logger.With(zap.Error(err)).Error("can not marshal metadata")

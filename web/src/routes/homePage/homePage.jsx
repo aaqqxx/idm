@@ -2,11 +2,11 @@ import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import "./homePage.scss";
 import { AuthContext } from "../../context/AuthContext";
 import idmServiceApi from "../../lib/api";
-import { IdmCreateDownloadTaskRequest } from "../../api/src";
 
 const FILTERS = [
   { id: "all", label: "全部" },
   { id: "active", label: "进行中" },
+  { id: "paused", label: "已暂停" },
   { id: "done", label: "已完成" },
   { id: "failed", label: "失败" },
 ];
@@ -63,12 +63,15 @@ function formatEta(seconds) {
 }
 
 function statusOf(task) {
-  return task.downloadStatus || "Pending";
+  const raw = task.downloadStatus;
+  if (raw === 5 || raw === "5" || raw === "Paused") return "Paused";
+  return raw || "Pending";
 }
 
 function matchesFilter(task, filter) {
   const status = statusOf(task);
   if (filter === "active") return status === "Pending" || status === "Downloading";
+  if (filter === "paused") return status === "Paused";
   if (filter === "done") return status === "Success";
   if (filter === "failed") return status === "Failed";
   return true;
@@ -105,6 +108,8 @@ function HomePage() {
   const [filter, setFilter] = useState("all");
   const [open, setOpen] = useState(false);
   const [urls, setUrls] = useState("");
+  const [rateKbps, setRateKbps] = useState("");
+  const [connections, setConnections] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -141,6 +146,7 @@ function HomePage() {
   const stats = useMemo(() => {
     let speed = 0;
     let active = 0;
+    let paused = 0;
     let done = 0;
     let failed = 0;
     for (const task of downloadTaskList) {
@@ -150,24 +156,33 @@ function HomePage() {
         speed += Number(parseMeta(task)["speed-bps"]) || 0;
       } else if (status === "Pending") {
         active += 1;
+      } else if (status === "Paused") {
+        paused += 1;
       } else if (status === "Success") {
         done += 1;
       } else if (status === "Failed") {
         failed += 1;
       }
     }
-    return { speed, active, done, failed };
+    return { speed, active, paused, done, failed };
   }, [downloadTaskList]);
 
   function createOne(url) {
-    return new Promise((resolve) => {
-      const request = new IdmCreateDownloadTaskRequest();
-      request.downloadType = "HTTP";
-      request.url = url;
-      idmServiceApi.idmServiceCreateDownloadTask(request, (err) => {
-        resolve(err ? err : null);
-      });
-    });
+    const body = { downloadType: "HTTP", url };
+    const rate = Number(rateKbps);
+    if (Number.isFinite(rate) && rate > 0) {
+      body.maxBytesPerSecond = Math.round(rate * 1024);
+    }
+    const conns = Number(connections);
+    if (Number.isFinite(conns) && conns > 0) {
+      body.maxConnections = Math.round(conns);
+    }
+    return fetch("/api/v1/tasks", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(async (response) => (response.ok ? null : await response.text()));
   }
 
   async function handleSubmit(event) {
@@ -199,6 +214,10 @@ function HomePage() {
     }
     setError(true);
     setMessage(`成功 ${created} 个，失败 ${failures.length} 个。请检查链接是否完整。`);
+  }
+
+  function pauseTask(task) {
+    fetch(`/api/v1/tasks/${task.id}/pause`, { method: "POST", credentials: "include" }).then(() => loadTasks());
   }
 
   function retryTask(task) {
@@ -257,6 +276,10 @@ function HomePage() {
           <strong>{stats.active}</strong>
         </div>
         <div>
+          <span>已暂停</span>
+          <strong>{stats.paused}</strong>
+        </div>
+        <div>
           <span>已完成</span>
           <strong>{stats.done}</strong>
         </div>
@@ -309,6 +332,7 @@ function HomePage() {
                     </span>
                     {status === "Downloading" && <span>{formatSpeed(meta["speed-bps"])}</span>}
                     {status === "Downloading" && eta && <span>剩余 {eta}</span>}
+                    {Number(meta["max-bytes-per-second"]) > 0 && <span>限速 {formatSpeed(meta["max-bytes-per-second"])}</span>}
                     {meta.active ? <span>{meta.active} 连接</span> : null}
                     {meta.segments ? <span>{meta.segments} 分段</span> : null}
                     {meta.error ? <span className="errorText">{String(meta.error)}</span> : null}
@@ -317,6 +341,12 @@ function HomePage() {
                 <div className="actions">
                   {status === "Success" && (
                     <button type="button" onClick={() => saveTask(task)}>保存文件</button>
+                  )}
+                  {(status === "Downloading" || status === "Pending") && (
+                    <button type="button" onClick={() => pauseTask(task)}>暂停</button>
+                  )}
+                  {status === "Paused" && (
+                    <button type="button" onClick={() => retryTask(task)}>继续</button>
                   )}
                   {status === "Failed" && (
                     <button type="button" onClick={() => retryTask(task)}>重试</button>
@@ -337,7 +367,26 @@ function HomePage() {
             onSubmit={handleSubmit}
           >
             <h2>新建下载</h2>
-            <p>每行一个链接，一次最多 20 个。只接受 http 和 https。</p>
+            <p>每行一个链接，一次最多 20 个。只接受 http 和 https。限速和连接数对这一批都生效。</p>
+            <div className="options">
+              <input
+                type="number"
+                min="1"
+                inputMode="numeric"
+                placeholder="限速 KB/s，留空不限"
+                value={rateKbps}
+                onChange={(event) => setRateKbps(event.target.value)}
+              />
+              <input
+                type="number"
+                min="1"
+                max="32"
+                inputMode="numeric"
+                placeholder="连接数，留空自动"
+                value={connections}
+                onChange={(event) => setConnections(event.target.value)}
+              />
+            </div>
             <textarea
               value={urls}
               onChange={(event) => setUrls(event.target.value)}
@@ -364,6 +413,7 @@ function statusLabel(status) {
   if (status === "Success") return "完成";
   if (status === "Failed") return "失败";
   if (status === "Pending") return "排队";
+  if (status === "Paused") return "已暂停";
   return status;
 }
 

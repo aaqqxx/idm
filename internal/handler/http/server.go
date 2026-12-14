@@ -73,6 +73,8 @@ func (s *server) Start(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.Handle("/", s.spaHandler)
 	mux.HandleFunc("GET /api/v1/tasks/{download_task_id}/content", s.serveTaskContent)
+	mux.HandleFunc("POST /api/v1/tasks/{download_task_id}/pause", s.pauseTask)
+	mux.HandleFunc("POST /api/v1/tasks", s.createTask)
 	mux.Handle("/api/", gwMux)
 
 	fmt.Printf("http server is running on %s\n", s.httpConfig.Address)

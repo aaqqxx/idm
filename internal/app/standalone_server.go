@@ -8,6 +8,7 @@ import (
 	"github.com/maxuanquang/idm/internal/handler/grpc"
 	"github.com/maxuanquang/idm/internal/handler/http"
 	"github.com/maxuanquang/idm/internal/handler/jobs"
+	"github.com/maxuanquang/idm/internal/logic"
 	"github.com/maxuanquang/idm/internal/utils"
 	"go.uber.org/zap"
 )
@@ -17,6 +18,7 @@ type StandaloneServer struct {
 	httpServer http.Server
 	mqConsumer consumer.RootConsumer
 	cron       jobs.Cron
+	tasks      logic.DownloadTaskLogic
 	logger     *zap.Logger
 }
 
@@ -25,6 +27,7 @@ func NewStandaloneServer(
 	httpServer http.Server,
 	mqConsumer consumer.RootConsumer,
 	cron jobs.Cron,
+	tasks logic.DownloadTaskLogic,
 	logger *zap.Logger,
 ) (StandaloneServer, error) {
 	return StandaloneServer{
@@ -32,11 +35,15 @@ func NewStandaloneServer(
 		httpServer: httpServer,
 		mqConsumer: mqConsumer,
 		cron:       cron,
+		tasks:      tasks,
 		logger:     logger,
 	}, nil
 }
 
 func (s *StandaloneServer) Start() {
+	if err := s.tasks.RecoverInterruptedDownloads(context.Background()); err != nil {
+		s.logger.With(zap.Error(err)).Error("can not recover interrupted downloads")
+	}
 
 	go func() {
 		err := s.grpcServer.Start(context.Background())
