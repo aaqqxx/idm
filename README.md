@@ -104,9 +104,48 @@ download:
   engine:
     enable_video_page_detection: true
     cookies_from_browser: ""   # chrome / firefox / edge / ...
+    cookies_file: ""           # Netscape cookies.txt (preferred in Cloud Agents)
     yt_dlp_binary: ""          # empty = PATH lookup
     proxy: ""                  # e.g. http://127.0.0.1:7890
     prefer_height: 0           # shared with HLS/DASH
+```
+
+When `deno` is on PATH, the yt-dlp engine also passes
+`--js-runtimes deno --remote-components ejs:github` so YouTube's player
+challenge can run.
+
+### Verify a video download (share link)
+
+Cloud Agent VMs often sit outside China. Uploading a 150 MB 4K file to
+阿里云盘 from there can crawl at ~0.05 MB/s, while an anonymous
+[gofile](https://gofile.io) upload finishes in seconds. Use the helper
+script when you need a human to download and eyeball quality:
+
+```bash
+# Desktop: pull Chrome cookies, prefer 4K, share via gofile
+python3 scripts/verify_video_download.py \
+  --url 'https://www.youtube.com/watch?v=VIDEO_ID' \
+  --cookies-from-browser chrome \
+  --height 2160
+
+# Headless / Cloud Agent: Netscape cookies.txt from the browser extension
+python3 scripts/verify_video_download.py \
+  --url 'https://www.youtube.com/watch?v=VIDEO_ID' \
+  --cookies /path/to/cookies.txt \
+  --height 2160
+
+# Or verify + share an already-downloaded file
+python3 scripts/verify_video_download.py --file ./clip.4k.mp4 --share gofile
+```
+
+The script writes `verify-output/verify-report.json` with `sha256`,
+ffprobe summary (codec / resolution / fps), and the share URL.
+`--share aliyun` is available when `ALIYUNDRIVE_REFRESH_TOKEN` is set,
+but prefer gofile from overseas hosts.
+
+```bash
+make verify-video URL='https://www.youtube.com/watch?v=VIDEO_ID' HEIGHT=2160
+# optional: COOKIES=/path/to/cookies.txt  or  BROWSER=chrome
 ```
 
 ### Adaptive streaming (HLS / DASH)

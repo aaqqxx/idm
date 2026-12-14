@@ -101,6 +101,11 @@ type Engine struct {
 	// "chrome", "edge", "chromium", "brave", "opera", "vivaldi", "safari".
 	CookiesFromBrowser string `yaml:"cookies_from_browser"`
 
+	// CookiesFile is a Netscape cookies.txt path for yt-dlp. Prefer this in
+	// headless environments (Cloud Agents) where no browser profile exists.
+	// When set, it overrides cookies_from_browser.
+	CookiesFile string `yaml:"cookies_file"`
+
 	// YtDlpBinary overrides the yt-dlp executable path. Empty means look up
 	// "yt-dlp" on PATH, then fall back to "python -m yt_dlp".
 	YtDlpBinary string `yaml:"yt_dlp_binary"`
@@ -138,6 +143,7 @@ func DefaultEngine() Engine {
 		PreferHeight:             0,
 		EnableVideoPageDetection: true,
 		CookiesFromBrowser:       "",
+		CookiesFile:              "",
 		YtDlpBinary:              "",
 		Proxy:                    "",
 	}

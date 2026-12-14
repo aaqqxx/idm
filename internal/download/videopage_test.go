@@ -1,6 +1,7 @@
 package download
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -47,6 +48,48 @@ func TestFormatSelector(t *testing.T) {
 	if got != want {
 		t.Fatalf("SingleStreamSelector(1080) = %q, want %q", got, want)
 	}
+}
+
+func TestBuildYtDlpArgsCookiesAndDeno(t *testing.T) {
+	opts := YtDlpOptions{
+		URL:                "https://www.youtube.com/watch?v=x",
+		PreferHeight:       2160,
+		Connections:        8,
+		MaxRetries:         5,
+		IdleTimeoutSeconds: 30,
+		CookiesFile:        "/tmp/cookies.txt",
+		CookiesFromBrowser: "chrome", // should be ignored when CookiesFile is set
+	}
+	args := buildYtDlpArgs(opts, "/tmp/out.%(ext)s", true, true)
+
+	join := strings.Join(args, " ")
+	if !containsPair(args, "--cookies", "/tmp/cookies.txt") {
+		t.Fatalf("expected --cookies file, got %q", join)
+	}
+	if containsPair(args, "--cookies-from-browser", "chrome") {
+		t.Fatalf("cookies file should win over browser profile: %q", join)
+	}
+	if !containsPair(args, "--js-runtimes", "deno") {
+		t.Fatalf("expected deno js runtime, got %q", join)
+	}
+	if !containsPair(args, "--remote-components", "ejs:github") {
+		t.Fatalf("expected ejs:github remote component, got %q", join)
+	}
+	if !containsPair(args, "--merge-output-format", "mp4") {
+		t.Fatalf("expected mp4 merge, got %q", join)
+	}
+	if args[len(args)-1] != opts.URL {
+		t.Fatalf("URL should be last arg, got %q", args[len(args)-1])
+	}
+}
+
+func containsPair(args []string, flag, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == value {
+			return true
+		}
+	}
+	return false
 }
 
 func TestParseYtDlpProgress(t *testing.T) {

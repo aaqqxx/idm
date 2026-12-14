@@ -93,3 +93,27 @@ docker-compose-prod-down:
 .PHONY: run
 run:
 	./build/idm standalone-server
+
+# Verify a video-page download and publish a fast share link (default: gofile).
+# Examples:
+#   make verify-video URL='https://www.youtube.com/watch?v=...' HEIGHT=2160 BROWSER=chrome
+#   make verify-video URL='https://www.youtube.com/watch?v=...' HEIGHT=2160 COOKIES=/tmp/cookies.txt
+#   make verify-video FILE=./clip.4k.mp4 SHARE=gofile
+#
+# Args are forwarded via VERIFY_ARGS so paths with spaces/apostrophes stay intact:
+#   make verify-video VERIFY_ARGS='--file "/tmp/Best Explanation.4k.mp4" --share none'
+.PHONY: verify-video
+verify-video:
+	python3 scripts/verify_video_download.py $(VERIFY_ARGS) \
+		$(if $(URL),--url $(URL),) \
+		$(if $(FILE),--file $(FILE),) \
+		$(if $(HEIGHT),--height $(HEIGHT),) \
+		$(if $(COOKIES),--cookies $(COOKIES),) \
+		$(if $(BROWSER),--cookies-from-browser $(BROWSER),) \
+		$(if $(SHARE),--share $(SHARE),) \
+		$(if $(PROXY),--proxy $(PROXY),)
+
+.PHONY: test-verify-video
+test-verify-video:
+	python3 scripts/test_verify_video_download.py
+	go test ./internal/download/ -run 'TestBuildYtDlpArgs|TestFormatSelector|TestURLLooksLikeVideoPage'
