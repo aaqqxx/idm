@@ -69,7 +69,7 @@ func TestThrottleRespectsRate(t *testing.T) {
 	elapsed := time.Since(start)
 	// Consuming a full second of budget after draining the burst should take
 	// on the order of a second; allow generous slack for CI.
-	if elapsed < 200*time.Millisecond {
+	if elapsed < 700*time.Millisecond {
 		t.Fatalf("throttle too permissive: %v for 1s of budget", elapsed)
 	}
 	if elapsed > 3*time.Second {
