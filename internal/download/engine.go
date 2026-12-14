@@ -218,6 +218,11 @@ func (e *Engine) Run(ctx context.Context, size int64) (Result, error) {
 			}
 			return e.finish(start, size, live)
 		case <-ticker.C:
+			// Workers record bytes on e.written. Fold that delta into the
+			// rate sampler on this goroutine before measuring the tick.
+			if delta := e.written.Load() - tp.bits; delta > 0 {
+				tp.Add(delta)
+			}
 			tp.Tick(time.Now())
 			if e.opts.Progress != nil {
 				e.opts.Progress(Progress{

@@ -34,12 +34,12 @@ function Register() {
     <div className="registerPage">
       <div className="formContainer">
         <form onSubmit={handleSubmit}>
-          <h1>Create an Account</h1>
-          <input name="accountName" type="text" placeholder="Account Name" />
-          <input name="password" type="password" placeholder="Password" />
-          <button disabled={isLoading}>Register</button>
+          <h1>创建账号</h1>
+          <input name="accountName" type="text" placeholder="账号，6 到 32 位字母或数字" minLength={6} maxLength={32} required />
+          <input name="password" type="password" placeholder="密码，6 到 32 位字母或数字" minLength={6} maxLength={32} required />
+          <button disabled={isLoading}>注册</button>
           {error && <span>{error}</span>}
-          <Link to="/login">Do you have an account?</Link>
+          <Link to="/login">已有账号？</Link>
         </form>
       </div>
     </div>

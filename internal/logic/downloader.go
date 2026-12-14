@@ -40,12 +40,14 @@ func NewHTTPDownloader(
 	downloadConfig configs.Download,
 	fileClient file.Client,
 	logger *zap.Logger,
+	onProgress func(download.Progress),
 ) (Downloader, error) {
 	return &httpDownloader{
-		url:    url,
-		cfg:    downloadConfig,
-		files:  fileClient,
-		logger: logger,
+		url:        url,
+		cfg:        downloadConfig,
+		files:      fileClient,
+		logger:     logger,
+		onProgress: onProgress,
 	}, nil
 }
 
@@ -59,20 +61,23 @@ func NewFTPDownloader(
 	downloadConfig configs.Download,
 	fileClient file.Client,
 	logger *zap.Logger,
+	onProgress func(download.Progress),
 ) (Downloader, error) {
 	return &ftpDownloader{
-		url:    url,
-		cfg:    downloadConfig,
-		files:  fileClient,
-		logger: logger,
+		url:        url,
+		cfg:        downloadConfig,
+		files:      fileClient,
+		logger:     logger,
+		onProgress: onProgress,
 	}, nil
 }
 
 type ftpDownloader struct {
-	url    string
-	cfg    configs.Download
-	files  file.Client
-	logger *zap.Logger
+	url        string
+	cfg        configs.Download
+	files      file.Client
+	logger     *zap.Logger
+	onProgress func(download.Progress)
 }
 
 // Download implements Downloader for FTP transfers.
@@ -108,6 +113,9 @@ func (f *ftpDownloader) Download(ctx context.Context, fileName string) (map[stri
 		SavePath: fileName,
 
 		Progress: func(p download.Progress) {
+			if f.onProgress != nil {
+				f.onProgress(p)
+			}
 			now := time.Now()
 			if now.Sub(lastLog) < 5*time.Second && p.Completed != p.Total {
 				return
@@ -152,10 +160,11 @@ func (f *ftpDownloader) Download(ctx context.Context, fileName string) (map[stri
 }
 
 type httpDownloader struct {
-	url    string
-	cfg    configs.Download
-	files  file.Client
-	logger *zap.Logger
+	url        string
+	cfg        configs.Download
+	files      file.Client
+	logger     *zap.Logger
+	onProgress func(download.Progress)
 }
 
 // Download implements Downloader.
@@ -219,6 +228,9 @@ func (h *httpDownloader) Download(ctx context.Context, fileName string) (map[str
 			return h.files.Sink(ctx, fileName)
 		},
 		Progress: func(p download.Progress) {
+			if h.onProgress != nil {
+				h.onProgress(p)
+			}
 			now := time.Now()
 			if now.Sub(lastLog) < 5*time.Second && p.Completed != p.Total {
 				return
@@ -298,6 +310,9 @@ func (h *httpDownloader) downloadVideoPage(
 			return h.files.Sink(ctx, name)
 		},
 		Progress: func(p download.Progress) {
+			if h.onProgress != nil {
+				h.onProgress(p)
+			}
 			now := time.Now()
 			if now.Sub(lastLog) < 5*time.Second && p.Completed != p.Total {
 				return
@@ -360,6 +375,9 @@ func (h *httpDownloader) downloadStream(
 		DisableResume: !eng.EnableResume,
 		StateDir:     eng.StateDirectory,
 		Progress: func(p download.Progress) {
+			if h.onProgress != nil {
+				h.onProgress(p)
+			}
 			now := time.Now()
 			if now.Sub(lastLog) < 5*time.Second && p.Completed != p.Total {
 				return
