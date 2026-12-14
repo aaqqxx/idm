@@ -58,12 +58,16 @@ def require(cmd: str, hint: str) -> str:
 
 
 def format_selector(height: int) -> str:
-    """Match internal/download.FormatSelector / idm-gui ytdlp_engine."""
-    h = f"[height<={height}]" if height > 0 else ""
-    return (
-        f"bv*{h}+ba{h}/b{h}/"
-        f"bv*{h}+ba/b{h}/best{h}/best"
-    )
+    """Match internal/download.FormatSelector.
+
+    Height filters apply only to video. Applying [height<=N] to audio makes
+    the first merge candidate fail and can strand yt-dlp on a low progressive
+    mux (e.g. 360p) even when higher separate tracks exist.
+    """
+    if height > 0:
+        h = f"[height<={height}]"
+        return f"bv*{h}+ba/b{h}/bv*+ba/b/best"
+    return "bv*+ba/b/best"
 
 
 def resolve_yt_dlp(binary: str = "") -> list[str]:

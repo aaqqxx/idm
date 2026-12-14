@@ -38,12 +38,13 @@ def ffmpeg_available() -> bool:
 #: Preferred format: a merged mp4 up to the configured height, falling back to
 #: the best single muxed file if separate tracks/merging are unavailable.
 def _format_selector(prefer_height: int) -> str:
-    height = f"[height<={prefer_height}]" if prefer_height else ""
-    # bv*+ba/b => best video + best audio, then best single muxed stream.
-    return (
-        f"bv*{height}+ba{height}/b{height}/"
-        f"bv*{height}+ba/b{height}/best{height}/best"
-    )
+    # Height filters apply only to video. Tagging audio with [height<=N]
+    # makes the first merge candidate fail and can strand yt-dlp on a low
+    # progressive mux even when higher separate tracks exist.
+    if prefer_height:
+        h = f"[height<={prefer_height}]"
+        return f"bv*{h}+ba/b{h}/bv*+ba/b/best"
+    return "bv*+ba/b/best"
 
 
 class YtDlpDownloader:

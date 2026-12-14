@@ -109,27 +109,27 @@ func DenoAvailable() bool {
 	return err == nil
 }
 
-// FormatSelector builds the yt-dlp -f string. Prefer a merged mp4 up to the
-// configured height, falling back to the best single muxed stream.
+// FormatSelector builds the yt-dlp -f string. Prefer separate best-video +
+// best-audio tracks (merged by ffmpeg) up to the configured height, then a
+// single muxed stream. Height filters apply only to video — tagging audio
+// with [height<=N] makes the first merge candidate fail and can strand the
+// selector on a low progressive mux (e.g. 360p) even when 720p tracks exist.
 func FormatSelector(preferHeight int) string {
-	height := ""
 	if preferHeight > 0 {
-		height = fmt.Sprintf("[height<=%d]", preferHeight)
+		h := fmt.Sprintf("[height<=%d]", preferHeight)
+		return fmt.Sprintf("bv*%s+ba/b%s/bv*+ba/b/best", h, h)
 	}
-	return fmt.Sprintf(
-		"bv*%s+ba%s/b%s/bv*%s+ba/b%s/best%s/best",
-		height, height, height, height, height, height,
-	)
+	return "bv*+ba/b/best"
 }
 
 // SingleStreamSelector is used when ffmpeg is missing: only a single muxed
 // stream can be produced, never a separate video+audio pair.
 func SingleStreamSelector(preferHeight int) string {
-	height := ""
 	if preferHeight > 0 {
-		height = fmt.Sprintf("[height<=%d]", preferHeight)
+		h := fmt.Sprintf("[height<=%d]", preferHeight)
+		return fmt.Sprintf("b%s/best%s/best", h, h)
 	}
-	return fmt.Sprintf("b%s/best%s/best", height, height)
+	return "b/best"
 }
 
 // buildYtDlpArgs assembles the yt-dlp CLI arguments for a video-page download.
