@@ -23,6 +23,9 @@
 # downloads
 downloads/
 
+# verify_video_download.py output
+verify-output/
+
 # Go workspace file
 go.work
 

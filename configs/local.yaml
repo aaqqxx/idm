@@ -70,5 +70,6 @@ download:
     # Video pages (YouTube / Vimeo / Bilibili / ...) via yt-dlp:
     enable_video_page_detection: true # route watch-page URLs to yt-dlp
     cookies_from_browser: "" # e.g. "chrome" / "firefox" to pass YouTube bot wall
+    cookies_file: "" # Netscape cookies.txt; preferred in headless / Cloud Agents
     yt_dlp_binary: "" # empty = look up yt-dlp, then python -m yt_dlp
     proxy: "" # e.g. "http://127.0.0.1:7890" (Clash) or "socks5://127.0.0.1:1080"

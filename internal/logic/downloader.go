@@ -305,6 +305,7 @@ func (h *httpDownloader) downloadVideoPage(
 		EnableResume:         eng.EnableResume,
 		Proxy:                eng.Proxy,
 		CookiesFromBrowser:   eng.CookiesFromBrowser,
+		CookiesFile:          eng.CookiesFile,
 		Binary:               eng.YtDlpBinary,
 		SinkFactory: func(ctx context.Context, name string) (download.Sink, error) {
 			return h.files.Sink(ctx, name)

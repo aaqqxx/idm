@@ -49,6 +49,12 @@ type YtDlpOptions struct {
 	// login cookies (needed to pass YouTube's bot wall). Empty disables it.
 	CookiesFromBrowser string
 
+	// CookiesFile is a Netscape-format cookies.txt path. Prefer this in
+	// headless / Cloud Agent environments where no interactive browser
+	// profile is available. Ignored when empty. If both CookiesFile and
+	// CookiesFromBrowser are set, CookiesFile wins.
+	CookiesFile string
+
 	// Binary overrides the yt-dlp executable. Empty means LookPath("yt-dlp")
 	// with a python -m yt_dlp fallback.
 	Binary string
@@ -96,27 +102,82 @@ func FFmpegAvailable() bool {
 	return err == nil
 }
 
-// FormatSelector builds the yt-dlp -f string. Prefer a merged mp4 up to the
-// configured height, falling back to the best single muxed stream.
+// DenoAvailable reports whether the Deno JS runtime is on PATH. YouTube's
+// current player challenge needs a JS runtime; yt-dlp uses Deno when present.
+func DenoAvailable() bool {
+	_, err := exec.LookPath("deno")
+	return err == nil
+}
+
+// FormatSelector builds the yt-dlp -f string. Prefer separate best-video +
+// best-audio tracks (merged by ffmpeg) up to the configured height, then a
+// single muxed stream. Height filters apply only to video — tagging audio
+// with [height<=N] makes the first merge candidate fail and can strand the
+// selector on a low progressive mux (e.g. 360p) even when 720p tracks exist.
 func FormatSelector(preferHeight int) string {
-	height := ""
 	if preferHeight > 0 {
-		height = fmt.Sprintf("[height<=%d]", preferHeight)
+		h := fmt.Sprintf("[height<=%d]", preferHeight)
+		return fmt.Sprintf("bv*%s+ba/b%s/bv*+ba/b/best", h, h)
 	}
-	return fmt.Sprintf(
-		"bv*%s+ba%s/b%s/bv*%s+ba/b%s/best%s/best",
-		height, height, height, height, height, height,
-	)
+	return "bv*+ba/b/best"
 }
 
 // SingleStreamSelector is used when ffmpeg is missing: only a single muxed
 // stream can be produced, never a separate video+audio pair.
 func SingleStreamSelector(preferHeight int) string {
-	height := ""
 	if preferHeight > 0 {
-		height = fmt.Sprintf("[height<=%d]", preferHeight)
+		h := fmt.Sprintf("[height<=%d]", preferHeight)
+		return fmt.Sprintf("b%s/best%s/best", h, h)
 	}
-	return fmt.Sprintf("b%s/best%s/best", height, height)
+	return "b/best"
+}
+
+// buildYtDlpArgs assembles the yt-dlp CLI arguments for a video-page download.
+// It is split out so cookies / JS-runtime wiring can be unit-tested without
+// shelling out.
+func buildYtDlpArgs(opts YtDlpOptions, outtmpl string, hasFFmpeg, hasDeno bool) []string {
+	format := FormatSelector(opts.PreferHeight)
+	if !hasFFmpeg {
+		format = SingleStreamSelector(opts.PreferHeight)
+	}
+
+	args := []string{
+		"--no-playlist",
+		"--newline",
+		"--progress",
+		"--no-warnings",
+		"--quiet",
+		"-f", format,
+		"-o", outtmpl,
+		"--retries", strconv.Itoa(opts.MaxRetries),
+		"--fragment-retries", strconv.Itoa(opts.MaxRetries),
+		"--extractor-retries", "1",
+		"--concurrent-fragments", strconv.Itoa(opts.Connections),
+		"--socket-timeout", strconv.Itoa(opts.IdleTimeoutSeconds),
+	}
+	if opts.EnableResume {
+		args = append(args, "--continue")
+	} else {
+		args = append(args, "--no-continue")
+	}
+	if proxy := strings.TrimSpace(opts.Proxy); proxy != "" {
+		args = append(args, "--proxy", proxy)
+	}
+	if cookies := strings.TrimSpace(opts.CookiesFile); cookies != "" {
+		args = append(args, "--cookies", cookies)
+	} else if browser := strings.TrimSpace(strings.ToLower(opts.CookiesFromBrowser)); browser != "" {
+		args = append(args, "--cookies-from-browser", browser)
+	}
+	// YouTube's player JS challenge needs a runtime. Prefer Deno when present;
+	// pull the remote ejs component the same way the verified Cloud Agent flow does.
+	if hasDeno {
+		args = append(args, "--js-runtimes", "deno", "--remote-components", "ejs:github")
+	}
+	if hasFFmpeg {
+		args = append(args, "--merge-output-format", "mp4")
+	}
+	args = append(args, opts.URL)
+	return args
 }
 
 // RunYtDlp downloads a video page by shelling out to yt-dlp, then publishes
@@ -150,42 +211,9 @@ func RunYtDlp(ctx context.Context, opts YtDlpOptions) (YtDlpResult, error) {
 	defer os.RemoveAll(spool)
 
 	hasFFmpeg := FFmpegAvailable()
-	format := FormatSelector(opts.PreferHeight)
-	if !hasFFmpeg {
-		format = SingleStreamSelector(opts.PreferHeight)
-	}
-
 	outtmpl := filepath.Join(spool, "media.%(ext)s")
 	args := append([]string{}, prefix...)
-	args = append(args,
-		"--no-playlist",
-		"--newline",
-		"--progress",
-		"--no-warnings",
-		"--quiet",
-		"-f", format,
-		"-o", outtmpl,
-		"--retries", strconv.Itoa(opts.MaxRetries),
-		"--fragment-retries", strconv.Itoa(opts.MaxRetries),
-		"--extractor-retries", "1",
-		"--concurrent-fragments", strconv.Itoa(opts.Connections),
-		"--socket-timeout", strconv.Itoa(opts.IdleTimeoutSeconds),
-	)
-	if opts.EnableResume {
-		args = append(args, "--continue")
-	} else {
-		args = append(args, "--no-continue")
-	}
-	if proxy := strings.TrimSpace(opts.Proxy); proxy != "" {
-		args = append(args, "--proxy", proxy)
-	}
-	if browser := strings.TrimSpace(strings.ToLower(opts.CookiesFromBrowser)); browser != "" {
-		args = append(args, "--cookies-from-browser", browser)
-	}
-	if hasFFmpeg {
-		args = append(args, "--merge-output-format", "mp4")
-	}
-	args = append(args, opts.URL)
+	args = append(args, buildYtDlpArgs(opts, outtmpl, hasFFmpeg, DenoAvailable())...)
 
 	start := time.Now()
 	cmd := exec.CommandContext(ctx, bin, args...)
