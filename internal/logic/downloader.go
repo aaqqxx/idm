@@ -28,6 +28,7 @@ const (
 	MetadataKeyHeight       = "height"
 	MetadataKeyBandwidth    = "bandwidth"
 	MetadataKeyEncrypted    = "encrypted"
+	MetadataKeyHasFFmpeg    = "has-ffmpeg"
 )
 
 type Downloader interface {
@@ -180,6 +181,13 @@ func (h *httpDownloader) Download(ctx context.Context, fileName string) (map[str
 		Password:  eng.Password,
 	}
 
+	// Video pages (YouTube and similar) need yt-dlp: the media is behind a
+	// page and often split into tracks. Checked before the raw-stream cases
+	// so a supported site is routed even when its URL has no stream suffix.
+	if eng.EnableVideoPageDetection && download.URLLooksLikeVideoPage(h.url) {
+		return h.downloadVideoPage(ctx, fileName, eng, logger)
+	}
+
 	// Streams (HLS/DASH) are many small resources rather than one ranged
 	// object, so they get their own pool-based path. Detection is content
 	// based, not extension based, because signed URLs usually hide it.
@@ -263,6 +271,68 @@ func mustParseDuration(raw string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return d
+}
+
+// downloadVideoPage fetches a YouTube-style video page via yt-dlp, then
+// publishes the merged file through the file client (local or S3).
+func (h *httpDownloader) downloadVideoPage(
+	ctx context.Context,
+	fileName string,
+	eng configs.Engine,
+	logger *zap.Logger,
+) (map[string]any, error) {
+	var lastLog time.Time
+
+	res, err := download.RunYtDlp(ctx, download.YtDlpOptions{
+		URL:                  h.url,
+		SavePath:             fileName,
+		PreferHeight:         eng.PreferHeight,
+		Connections:          eng.MaxConnections,
+		MaxRetries:           eng.MaxRetries,
+		IdleTimeoutSeconds:   int(mustParseDuration(eng.IdleTimeout, 30*time.Second).Seconds()),
+		EnableResume:         eng.EnableResume,
+		Proxy:                eng.Proxy,
+		CookiesFromBrowser:   eng.CookiesFromBrowser,
+		Binary:               eng.YtDlpBinary,
+		SinkFactory: func(ctx context.Context, name string) (download.Sink, error) {
+			return h.files.Sink(ctx, name)
+		},
+		Progress: func(p download.Progress) {
+			now := time.Now()
+			if now.Sub(lastLog) < 5*time.Second && p.Completed != p.Total {
+				return
+			}
+			lastLog = now
+			pct := 0.0
+			if p.Total > 0 {
+				pct = float64(p.Completed) / float64(p.Total) * 100
+			}
+			logger.Info("video-page progress",
+				zap.Int64("completed", p.Completed),
+				zap.Int64("total", p.Total),
+				zap.Float64("percent", pct),
+				zap.Int64("speed_bps", p.BytesPerS),
+			)
+		},
+	})
+	if err != nil {
+		logger.With(zap.Error(err)).Error("video-page download failed")
+		return nil, fmt.Errorf("video-page download %s: %w", h.url, err)
+	}
+
+	logger.Info("video-page download complete",
+		zap.Int64("bytes", res.Bytes),
+		zap.Bool("has_ffmpeg", res.HasFFmpeg),
+		zap.Duration("elapsed", res.Elapsed),
+	)
+
+	return map[string]any{
+		MetadataKeyFileName:  fileName,
+		MetadataKeyKind:      "video-page",
+		MetadataKeySize:      res.Bytes,
+		MetadataKeyElapsedMS: res.Elapsed.Milliseconds(),
+		MetadataKeyHasFFmpeg: res.HasFFmpeg,
+	}, nil
 }
 
 // downloadStream fetches an HLS or DASH presentation into a single local file.

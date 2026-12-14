@@ -324,3 +324,24 @@
 - `idm-gui/test_core.py`（修改：新增 X14）
 
 关联需求：比 IDM 更稳定（并发槽位紧张时按用户意图分配带宽）
+
+## 2026-12-14 23:15 · AI助手
+
+**变更概要（批次 14：Go 后端接入 YouTube / 视频页下载）**
+
+- GUI（`idm-gui`）早就通过 yt-dlp 支持 YouTube 等视频页；Go 服务端此前只会把
+  watch URL 当普通 HTTP，下到的是 HTML。
+- 新增 `URLLooksLikeVideoPage`（按主机名识别 YouTube / Vimeo / Bilibili 等），
+  在 HLS/DASH 检测之前路由到 `RunYtDlp`。
+- `RunYtDlp` 调用本机 `yt-dlp`（或 `python -m yt_dlp`），解析进度行，
+  经现有 Sink 发布到本地目录或 S3；缺 yt-dlp 时给出可操作的报错。
+- 配置项：`enable_video_page_detection`、`cookies_from_browser`、
+  `yt_dlp_binary`、`proxy`（与 GUI 语义对齐）。
+
+受影响文件（相对路径）：
+
+- `internal/download/videopage.go`、`ytdlp.go`、`videopage_test.go`（新增）
+- `internal/configs/download.go`、`internal/logic/downloader.go`（修改）
+- `configs/local.yaml`、`README.md`（修改）
+
+关联需求：服务端与桌面端能力对齐（粘贴 YouTube 链接即可下）

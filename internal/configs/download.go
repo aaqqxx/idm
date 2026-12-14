@@ -91,6 +91,23 @@ type Engine struct {
 	// PreferHeight selects a video rendition by height for streams. Zero picks
 	// the best available.
 	PreferHeight int `yaml:"prefer_height"`
+
+	// EnableVideoPageDetection routes YouTube and similar video *page* URLs
+	// to yt-dlp (mirrors idm-gui's ytdlp_engine).
+	EnableVideoPageDetection bool `yaml:"enable_video_page_detection"`
+
+	// CookiesFromBrowser hands yt-dlp a browser profile so it can read login
+	// cookies (needed to pass YouTube's bot wall). One of: "", "firefox",
+	// "chrome", "edge", "chromium", "brave", "opera", "vivaldi", "safari".
+	CookiesFromBrowser string `yaml:"cookies_from_browser"`
+
+	// YtDlpBinary overrides the yt-dlp executable path. Empty means look up
+	// "yt-dlp" on PATH, then fall back to "python -m yt_dlp".
+	YtDlpBinary string `yaml:"yt_dlp_binary"`
+
+	// Proxy is an HTTP/SOCKS proxy for yt-dlp (and optionally other engines
+	// later), e.g. "http://127.0.0.1:7890". Empty means a direct connection.
+	Proxy string `yaml:"proxy"`
 }
 
 func DefaultEngine() Engine {
@@ -117,8 +134,12 @@ func DefaultEngine() Engine {
 		Username: "",
 		Password: "",
 
-		EnableStreamDetection: true,
-		PreferHeight:          0,
+		EnableStreamDetection:    true,
+		PreferHeight:             0,
+		EnableVideoPageDetection: true,
+		CookiesFromBrowser:       "",
+		YtDlpBinary:              "",
+		Proxy:                    "",
 	}
 }
 

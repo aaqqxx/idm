@@ -79,8 +79,35 @@ controller). The constants below are the actual values from that binary.
 | Fragmented on out-of-order writes | Full size preallocated before transfer starts |
 | Can't download Referer/Cookie/authed links | `Request` options: headers, Referer, cookies, Basic Auth |
 | Stream downloads need external ffmpeg | Native HLS + DASH with AES-128 decryption |
+| YouTube/watch pages just save HTML | yt-dlp video-page engine (+ optional ffmpeg merge) |
 | Whole stream pinned in memory | Segments staged on disk: 120 MiB stream ≈ 8 MiB heap |
 | FTP ignored / crashes the worker | Segmented FTP via REST, one session per connection |
+
+### Video pages (YouTube etc.)
+
+Watch-page URLs (YouTube, Vimeo, Bilibili, …) are routed to yt-dlp
+(`internal/download/ytdlp.go`, `videopage.go`), matching `idm-gui`'s
+`ytdlp_engine.py`. Detection is by host, checked before HLS/DASH so a
+supported site is never mistaken for a plain HTTP download of HTML.
+
+- Requires `yt-dlp` on PATH (or `python -m yt_dlp`). Keep it updated:
+  `pip install -U yt-dlp`.
+- `ffmpeg` on PATH is optional but needed for full quality: YouTube often
+  serves separate video+audio tracks that must be merged into one `.mp4`.
+- `cookies_from_browser` (e.g. `chrome`) hands yt-dlp your browser login
+  cookies so YouTube's "Sign in to confirm you're not a bot" wall passes.
+- The finished file is published through the same local/S3 sink as other
+  engines.
+
+```yaml
+download:
+  engine:
+    enable_video_page_detection: true
+    cookies_from_browser: ""   # chrome / firefox / edge / ...
+    yt_dlp_binary: ""          # empty = PATH lookup
+    proxy: ""                  # e.g. http://127.0.0.1:7890
+    prefer_height: 0           # shared with HLS/DASH
+```
 
 ### Adaptive streaming (HLS / DASH)
 
