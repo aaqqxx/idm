@@ -62,12 +62,14 @@ def format_selector(height: int) -> str:
 
     Height filters apply only to video. Applying [height<=N] to audio makes
     the first merge candidate fail and can strand yt-dlp on a low progressive
-    mux (e.g. 360p) even when higher separate tracks exist.
+    mux (e.g. 360p) even when higher separate tracks exist. Prefer English
+    audio when present, otherwise any bestaudio.
     """
+    audio = "ba[language^=en]/ba"
     if height > 0:
         h = f"[height<={height}]"
-        return f"bv*{h}+ba/b{h}/bv*+ba/b/best"
-    return "bv*+ba/b/best"
+        return f"bv*{h}+{audio}/b{h}/bv*+{audio}/b/best"
+    return f"bv*+{audio}/b/best"
 
 
 def resolve_yt_dlp(binary: str = "") -> list[str]:

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,6 +96,53 @@ var ErrRetriesExhausted = errors.New("download: retries exhausted, transfer aban
 // connection. It is a normal control-flow signal, not a failure.
 var errSegmentReassigned = errors.New("download: segment reassigned")
 
+// httpStatusError is a retryable HTTP failure. 429/503 carry Retry-After so
+// workers can back off instead of hot-looping the CDN rate limiter.
+type httpStatusError struct {
+	Code       int
+	Status     string
+	RetryAfter time.Duration
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("download: HTTP %s", e.Status)
+}
+
+// parseRetryAfter reads a Retry-After header in delta-seconds form. HTTP-date
+// values are ignored; a bad or missing header yields zero. Cap at 30s so a
+// hostile header cannot hang the transfer.
+func parseRetryAfter(h http.Header) time.Duration {
+	raw := h.Get("Retry-After")
+	if raw == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs < 0 {
+		return 0
+	}
+	d := time.Duration(secs) * time.Second
+	if d > 30*time.Second {
+		return 30 * time.Second
+	}
+	return d
+}
+
+// retryBackoff picks how long a worker should wait before reclaiming work.
+func retryBackoff(err error) time.Duration {
+	var he *httpStatusError
+	if errors.As(err, &he) {
+		base := 250 * time.Millisecond
+		if he.Code == http.StatusTooManyRequests || he.Code == http.StatusServiceUnavailable {
+			base = time.Second
+		}
+		if he.RetryAfter > base {
+			return he.RetryAfter
+		}
+		return base
+	}
+	return 0
+}
+
 // Engine executes one segmented HTTP transfer. It owns the segment table, the
 // worker pool, and the adaptive growth loop �?the same three pieces IDM splits
 // across Session, ChunksList, and the optional-connection controller.
@@ -136,10 +184,10 @@ func NewEngine(opts Options, client *http.Client, sink Sink) (*Engine, error) {
 		opts.MinChunk = 10 * 1024
 	}
 	if opts.MinWorkUnit < opts.MinChunk {
-		opts.MinWorkUnit = 256 * 1024
+		opts.MinWorkUnit = defaultMinWorkUnit
 	}
 	if opts.BufferSize <= 0 {
-		opts.BufferSize = 128 * 1024
+		opts.BufferSize = defaultBufferSize
 	}
 	if opts.IdleTimeout <= 0 {
 		opts.IdleTimeout = 30 * time.Second
@@ -322,7 +370,7 @@ func NewEngineWithFetcher(lim EngineOptions, table *SegmentTable, sink Sink, f f
 		lim.MinChunk = 10 * 1024
 	}
 	if lim.MinWorkUnit < lim.MinChunk {
-		lim.MinWorkUnit = 256 * 1024
+		lim.MinWorkUnit = defaultMinWorkUnit
 	}
 	if lim.MaxRetries <= 0 {
 		lim.MaxRetries = 5
@@ -443,16 +491,22 @@ func (e *Engine) worker(ctx context.Context, slot int) {
 			}
 			e.noteRetry()
 			e.table.Release(seg.ID)
-			if !e.table.BumpRetry(seg.ID, e.opts.MaxRetries) {
-				// Budget exhausted; leave it for another worker but do not
-				// spin. A slow retry delay avoids a hot loop.
+			budgetOK := e.table.BumpRetry(seg.ID, e.opts.MaxRetries)
+			delay := retryBackoff(err)
+			if !budgetOK && delay < time.Second {
+				// Exhausted budget: always pause so we never hot-loop.
+				delay = time.Second
+			}
+			if delay > 0 {
 				select {
 				case <-ctx.Done():
 					return
 				case <-e.stopCh:
 					return
-				case <-time.After(time.Second):
+				case <-time.After(delay):
 				}
+			}
+			if !budgetOK {
 				e.table.Requeue(seg.ID)
 
 				// If every outstanding span has exhausted its budget, no
@@ -498,14 +552,34 @@ func (e *Engine) fetchHTTPSegment(ctx context.Context, slot int, seg *Segment) e
 
 	lastByte := time.Now()
 	var stalled atomic.Bool
-
-	watchdog := time.AfterFunc(e.opts.IdleTimeout, func() {
-		if time.Since(lastByte) >= e.opts.IdleTimeout {
-			stalled.Store(true)
-			cancel()
+	var watchdogMu sync.Mutex
+	var watchdog *time.Timer
+	var armWatchdog func()
+	armWatchdog = func() {
+		watchdogMu.Lock()
+		defer watchdogMu.Unlock()
+		if watchdog != nil {
+			watchdog.Stop()
 		}
-	})
-	defer watchdog.Stop()
+		watchdog = time.AfterFunc(e.opts.IdleTimeout, func() {
+			if time.Since(lastByte) >= e.opts.IdleTimeout {
+				stalled.Store(true)
+				cancel()
+				return
+			}
+			// Bytes arrived after this timer was scheduled; re-arm so a
+			// healthy slow stream is not abandoned by a one-shot fire.
+			armWatchdog()
+		})
+	}
+	armWatchdog()
+	defer func() {
+		watchdogMu.Lock()
+		if watchdog != nil {
+			watchdog.Stop()
+		}
+		watchdogMu.Unlock()
+	}()
 
 	req, err := http.NewRequestWithContext(segCtx, http.MethodGet, e.opts.URL, http.NoBody)
 	if err != nil {
@@ -534,7 +608,26 @@ func (e *Engine) fetchHTTPSegment(ctx context.Context, slot int, seg *Segment) e
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		// Expected for a Range request.
+	case http.StatusOK:
+		// Some servers ignore Range and return the whole object as 200. That
+		// is only safe when we asked for the entire file; a mid-file 200 would
+		// overwrite earlier spans with bytes from offset 0.
+		if start != 0 || (e.opts.Size > 0 && end != e.opts.Size-1) {
+			return fmt.Errorf("download: segment %d range ignored (HTTP 200 for bytes=%d-%d)", seg.ID, start, end)
+		}
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return &httpStatusError{
+			Code:       resp.StatusCode,
+			Status:     resp.Status,
+			RetryAfter: parseRetryAfter(resp.Header),
+		}
+	default:
+		if resp.StatusCode >= 400 {
+			return &httpStatusError{Code: resp.StatusCode, Status: resp.Status}
+		}
 		return fmt.Errorf("download: segment %d got %s", seg.ID, resp.Status)
 	}
 
@@ -571,7 +664,7 @@ func (e *Engine) fetchHTTPSegment(ctx context.Context, slot int, seg *Segment) e
 		n, rerr := resp.Body.Read(readBuf)
 		if n > 0 {
 			lastByte = time.Now()
-			watchdog.Reset(e.opts.IdleTimeout)
+			armWatchdog()
 
 			if _, werr := e.sink.WriterAt().WriteAt(readBuf[:n], off); werr != nil {
 				return fmt.Errorf("download: write segment %d: %w", seg.ID, werr)

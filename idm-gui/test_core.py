@@ -1233,7 +1233,9 @@ def test_video_page_routing() -> None:
         sel = _format_selector(720)
         check("selector merges tracks", "+" in sel, sel)
         check("selector caps height", "height<=720" in sel, sel)
+        check("selector prefers en audio", "ba[language^=en]" in sel, sel)
         check("no-height selector", "height<=" not in _format_selector(0))
+        check("no-height prefers en audio", "ba[language^=en]" in _format_selector(0))
 
         # Filename reporting: the produced file's name is handed back.
         names = []

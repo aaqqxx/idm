@@ -30,6 +30,13 @@ func TestRunMediaFlatMemoryOverManyLargeSegments(t *testing.T) {
 		heapLimit = 48 << 20 // 48 MiB: far below the total payload
 	)
 
+	// Earlier tests in the package can leave a large live heap; force a GC and
+	// subtract that baseline so this guard measures the transfer itself.
+	runtime.GC()
+	var baseStats runtime.MemStats
+	runtime.ReadMemStats(&baseStats)
+	baseline := baseStats.HeapAlloc
+
 	// Serve the same bytes for every segment so the payload is real but the
 	// expected output stays trivially checkable.
 	chunk := bytes.Repeat([]byte("m"), segSize)
@@ -111,14 +118,19 @@ func TestRunMediaFlatMemoryOverManyLargeSegments(t *testing.T) {
 	muProf.Lock()
 	observed := peak
 	muProf.Unlock()
-	t.Logf("payload=%d MiB  peak_heap=%.1f MiB  concurrency=%d",
-		wantSize>>20, float64(observed)/(1<<20), res.Concurrency)
+	var delta uint64
+	if observed > baseline {
+		delta = observed - baseline
+	}
+	t.Logf("payload=%d MiB  peak_heap=%.1f MiB  baseline=%.1f MiB  delta=%.1f MiB  concurrency=%d",
+		wantSize>>20, float64(observed)/(1<<20), float64(baseline)/(1<<20),
+		float64(delta)/(1<<20), res.Concurrency)
 
 	// Staging on disk must keep the heap well below the payload size. Allow
 	// generous slack for the read buffers and the runtime's own overhead.
-	if observed > uint64(heapLimit) {
-		t.Fatalf("peak heap %.1f MiB exceeds %d MiB: segments are being held in memory",
-			float64(observed)/(1<<20), heapLimit>>20)
+	if delta > uint64(heapLimit) {
+		t.Fatalf("heap delta %.1f MiB exceeds %d MiB: segments are being held in memory",
+			float64(delta)/(1<<20), heapLimit>>20)
 	}
 
 	// Ordering must still hold under concurrency.

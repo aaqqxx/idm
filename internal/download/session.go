@@ -2,6 +2,7 @@ package download
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -86,20 +87,37 @@ type SessionResult struct {
 	Segments int
 }
 
-// newBoundedTransport builds a transport that keeps parallelism honest: without
-// MaxConnsPerHost the pool would silently serialise on the shared default
-// transport's idle connection limit.
-func newBoundedTransport(maxConns int) *http.Transport {
+// defaultMinWorkUnit mirrors aria2's typical min-split-size (1 MiB): smaller
+// slices waste round-trips without raising throughput on CDN edges.
+const defaultMinWorkUnit = 1 << 20
+
+// defaultBufferSize is large enough to keep a saturated 1 Gbps link fed
+// without hammering the scheduler with tiny copy loops.
+const defaultBufferSize = 256 << 10
+
+// newRangeTransport builds an HTTP/1.1 transport tuned for multi-connection
+// Range downloads. HTTP/2 is intentionally disabled: a single H2 connection
+// multiplexes every Range stream, and CDNs that rate-limit by stream (OVH,
+// some Cloudflare edges) answer with 429 and stall the whole transfer. aria2
+// and IDM both stay on HTTP/1.1 for the same reason — one TCP socket per
+// connection keeps parallelism real.
+func newRangeTransport(maxConns int, dialTimeout time.Duration) *http.Transport {
 	if maxConns < 1 {
 		maxConns = 1
+	}
+	if dialTimeout <= 0 {
+		dialTimeout = 15 * time.Second
 	}
 	return &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
+			Timeout:   dialTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2: false,
+		// An empty TLSNextProto map disables automatic HTTP/2 negotiation so
+		// ALPN cannot silently re-enable h2 despite ForceAttemptHTTP2=false.
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 		MaxIdleConns:          maxConns * 2,
 		MaxIdleConnsPerHost:   maxConns,
 		MaxConnsPerHost:       maxConns,
@@ -107,10 +125,17 @@ func newBoundedTransport(maxConns int) *http.Transport {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
-		// Media and Range payloads must not be transparently decompressed,
-		// otherwise byte offsets stop matching the remote resource.
+		// Range payloads must not be transparently decompressed, otherwise
+		// byte offsets stop matching the remote resource.
 		DisableCompression: true,
 	}
+}
+
+// newBoundedTransport builds a transport that keeps parallelism honest: without
+// MaxConnsPerHost the pool would silently serialise on the shared default
+// transport's idle connection limit.
+func newBoundedTransport(maxConns int) *http.Transport {
+	return newRangeTransport(maxConns, 15*time.Second)
 }
 
 // newHTTPClient builds the per-download client. A dedicated client (rather
@@ -122,32 +147,8 @@ func newHTTPClient(cfg SessionConfig, parallelism int) *http.Client {
 	if dial <= 0 {
 		dial = 15 * time.Second
 	}
-	maxConns := parallelism
-	if maxConns < 1 {
-		maxConns = 1
-	}
-
-	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   dial,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          maxConns * 2,
-		MaxIdleConnsPerHost:   maxConns,
-		MaxConnsPerHost:       maxConns,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-		// Range downloads must not be transparently decompressed, otherwise
-		// the byte offsets stop matching the remote file.
-		DisableCompression: true,
-	}
-
 	return &http.Client{
-		Transport: tr,
+		Transport: newRangeTransport(parallelism, dial),
 		Timeout:   0, // managed per-connection via context and idle watchdog
 	}
 }
@@ -186,7 +187,7 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 	}
 	minUnit := cfg.MinWorkUnit
 	if minUnit < minChunk {
-		minUnit = 256 * 1024
+		minUnit = defaultMinWorkUnit
 	}
 	idle := cfg.IdleTimeout
 	if idle <= 0 {
@@ -198,7 +199,7 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 	}
 	bufSize := cfg.BufferSize
 	if bufSize <= 0 {
-		bufSize = 128 * 1024
+		bufSize = defaultBufferSize
 	}
 	ua := cfg.UserAgent
 	if ua == "" {
@@ -299,9 +300,13 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 		defer closer.Close()
 	}
 
-	// A non-range-capable server forces a single ordered connection.
+	// A non-range-capable server forces a single ordered connection. Clamp the
+	// planner ceilings too, otherwise the runtime growth loop would still
+	// EnsureSpans into overlapping full-body GETs and corrupt the file.
 	if !probe.SupportsRange {
 		initial = 1
+		engine.MaxConnections = 1
+		engine.HardCap = 1
 	}
 
 	eng, err := NewEngine(Options{
