@@ -1,0 +1,1 @@
+"""PyQt6 dialogs and widgets for IDM-GUI."""

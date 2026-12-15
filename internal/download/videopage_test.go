@@ -1,0 +1,86 @@
+package download
+
+import (
+	"testing"
+)
+
+func TestURLLooksLikeVideoPage(t *testing.T) {
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{"https://www.youtube.com/watch?v=x", true},
+		{"https://youtu.be/x", true},
+		{"https://music.youtube.com/watch?v=x", true},
+		{"https://m.youtube.com/watch?v=x", true},
+		{"https://vimeo.com/1", true},
+		{"https://www.bilibili.com/video/BV1", true},
+		{"https://b23.tv/abc", true},
+		{"https://www.tiktok.com/@u/video/1", true},
+		{"https://example.com/watch?v=x", false},
+		{"https://notyoutube.com.evil.test/watch", false},
+		{"https://cdn.example.com/movie.mp4", false},
+		{"https://cdn.example.com/master.m3u8", false},
+		{"ftp://host/file.bin", false},
+		{"", false},
+		{"://bad", false},
+	}
+	for _, tc := range cases {
+		if got := URLLooksLikeVideoPage(tc.url); got != tc.want {
+			t.Fatalf("URLLooksLikeVideoPage(%q) = %v, want %v", tc.url, got, tc.want)
+		}
+	}
+}
+
+func TestFormatSelector(t *testing.T) {
+	got := FormatSelector(0)
+	if got != "bv*+ba/b/bv*+ba/b/best/best" {
+		t.Fatalf("FormatSelector(0) = %q", got)
+	}
+	got = FormatSelector(720)
+	want := "bv*[height<=720]+ba[height<=720]/b[height<=720]/bv*[height<=720]+ba/b[height<=720]/best[height<=720]/best"
+	if got != want {
+		t.Fatalf("FormatSelector(720) = %q, want %q", got, want)
+	}
+	got = SingleStreamSelector(1080)
+	want = "b[height<=1080]/best[height<=1080]/best"
+	if got != want {
+		t.Fatalf("SingleStreamSelector(1080) = %q, want %q", got, want)
+	}
+}
+
+func TestParseYtDlpProgress(t *testing.T) {
+	pct, total, speed, ok := parseYtDlpProgress(
+		"[download]  45.2% of  10.00MiB at  1.23MiB/s ETA 00:04",
+	)
+	if !ok {
+		t.Fatal("expected a match")
+	}
+	if pct < 45.1 || pct > 45.3 {
+		t.Fatalf("pct = %v", pct)
+	}
+	if total < 10*1024*1024-1024 || total > 10*1024*1024+1024 {
+		t.Fatalf("total = %d", total)
+	}
+	wantSpeed := parseSizeToken("1.23", "MiB")
+	if speed != wantSpeed {
+		t.Fatalf("speed = %d, want %d", speed, wantSpeed)
+	}
+
+	_, _, _, ok = parseYtDlpProgress("[Merger] Merging formats into \"x.mp4\"")
+	if ok {
+		t.Fatal("merger line should not match")
+	}
+}
+
+func TestVideoPageBeforeStream(t *testing.T) {
+	// A YouTube watch URL must never be mistaken for an HLS/DASH stream just
+	// because stream detection also looks at paths.
+	url := "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+	if !URLLooksLikeVideoPage(url) {
+		t.Fatal("expected video page")
+	}
+	if URLLooksLikeStream(url) {
+		t.Fatal("watch URL must not look like a stream manifest")
+	}
+}

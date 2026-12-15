@@ -1,0 +1,24 @@
+# The GUI runs on either binding. PyQt5 is the safer default on Windows,
+# where PyQt6 refuses to load without the WinRT API-set DLLs
+# (api-ms-win-core-winrt-*). Install one of these:
+#   pip install PyQt5
+#   pip install PyQt6
+PyQt5>=5.15
+cryptography>=42.0
+
+# Optional: download video pages (YouTube and ~1800 sites). Without it those
+# tasks fail with a clear message; everything else works.
+#   pip install yt-dlp
+
+# Optional: SOCKS proxies (Clash socks port, etc). HTTP proxies need
+# nothing extra; socks5:// needs this.
+#   pip install pysocks
+# pysocks
+# yt-dlp merges separate video+audio tracks with ffmpeg, so install ffmpeg too
+# for full-quality video: https://ffmpeg.org/download.html
+yt-dlp
+
+# Optional: SOCKS proxies (Clash socks port, etc). HTTP proxies need
+# nothing extra; socks5:// needs this.
+#   pip install pysocks
+# pysocks

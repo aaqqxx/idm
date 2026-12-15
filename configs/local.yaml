@@ -64,3 +64,11 @@ download:
     cookies: [] # e.g. ["session=abc123"]
     username: "" # HTTP Basic Auth
     password: ""
+    # Adaptive streaming (HLS/DASH) support:
+    enable_stream_detection: true # route .m3u8/.mpd to the stream engine
+    prefer_height: 0 # video rendition by height (1080, 720, ...); 0 = best
+    # Video pages (YouTube / Vimeo / Bilibili / ...) via yt-dlp:
+    enable_video_page_detection: true # route watch-page URLs to yt-dlp
+    cookies_from_browser: "" # e.g. "chrome" / "firefox" to pass YouTube bot wall
+    yt_dlp_binary: "" # empty = look up yt-dlp, then python -m yt_dlp
+    proxy: "" # e.g. "http://127.0.0.1:7890" (Clash) or "socks5://127.0.0.1:1080"

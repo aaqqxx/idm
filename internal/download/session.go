@@ -86,6 +86,33 @@ type SessionResult struct {
 	Segments int
 }
 
+// newBoundedTransport builds a transport that keeps parallelism honest: without
+// MaxConnsPerHost the pool would silently serialise on the shared default
+// transport's idle connection limit.
+func newBoundedTransport(maxConns int) *http.Transport {
+	if maxConns < 1 {
+		maxConns = 1
+	}
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          maxConns * 2,
+		MaxIdleConnsPerHost:   maxConns,
+		MaxConnsPerHost:       maxConns,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		// Media and Range payloads must not be transparently decompressed,
+		// otherwise byte offsets stop matching the remote resource.
+		DisableCompression: true,
+	}
+}
+
 // newHTTPClient builds the per-download client. A dedicated client (rather
 // than http.DefaultClient) lets every connection carry its own idle pool entry
 // so that MaxConnsPerHost actually bounds parallelism instead of serialising

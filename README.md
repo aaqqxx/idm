@@ -10,6 +10,35 @@ Internet Download Manager is a Go-based application designed to manage and facil
 - Detailed download progress tracking and status updates.
 - Cross-platform compatibility.
 
+## Desktop app (`idm-gui`)
+
+`idm-gui/` is a standalone PyQt desktop client modelled on Internet Download
+Manager 6.43. It does not talk to the Go server: it is its own program with its
+own engine, and it is what the "download manager" experience means in this repo.
+
+```
+idm-gui/
+  core/            # Qt-free engine + task management
+    manager.py     # TaskManager: persistence, scheduling, run tokens, auto-retry
+    downloader.py  # task model, options, rate limiter, checkpoints
+    http_engine.py # segmented HTTP/HTTPS, no-length fallback, error classes
+    ftp_engine.py  # segmented FTP via REST
+    stream_engine.py # HLS/DASH fetch, staging, assembly
+    ytdlp_engine.py  # YouTube & video pages via yt-dlp
+    settings.py, sniff.py, hls_parser.py, dash_parser.py, stream_models.py
+    logbook.py       # rotating log beside the task list
+  ui/dialogs.py    # task, stream, options, speed-limit and about dialogs
+  idm_gui.py       # main window
+  test_core.py     # 224 headless checks (HTTP, HLS, DASH, manager, settings)
+  test_ftp.py      # 28 checks against an in-process FTP server
+  test_gui.py      # 37 checks of the window on whichever Qt binding
+```
+
+Run it with `python idm_gui.py` (or double-click `run.bat`); see
+[`idm-gui/README.md`](idm-gui/README.md) for installation, proxy/stream
+handling and packaging. Change history for both halves of the project lives in
+[`log.md`](log.md).
+
 ## Segmented download engine
 
 The transfer core (`internal/download`) is a multi-connection segmented downloader. Its
@@ -49,6 +78,85 @@ controller). The constants below are the actual values from that binary.
 | No bandwidth control | Shared token bucket caps aggregate rate |
 | Fragmented on out-of-order writes | Full size preallocated before transfer starts |
 | Can't download Referer/Cookie/authed links | `Request` options: headers, Referer, cookies, Basic Auth |
+| Stream downloads need external ffmpeg | Native HLS + DASH with AES-128 decryption |
+| YouTube/watch pages just save HTML | yt-dlp video-page engine (+ optional ffmpeg merge) |
+| Whole stream pinned in memory | Segments staged on disk: 120 MiB stream ≈ 8 MiB heap |
+| FTP ignored / crashes the worker | Segmented FTP via REST, one session per connection |
+
+### Video pages (YouTube etc.)
+
+Watch-page URLs (YouTube, Vimeo, Bilibili, …) are routed to yt-dlp
+(`internal/download/ytdlp.go`, `videopage.go`), matching `idm-gui`'s
+`ytdlp_engine.py`. Detection is by host, checked before HLS/DASH so a
+supported site is never mistaken for a plain HTTP download of HTML.
+
+- Requires `yt-dlp` on PATH (or `python -m yt_dlp`). Keep it updated:
+  `pip install -U yt-dlp`.
+- `ffmpeg` on PATH is optional but needed for full quality: YouTube often
+  serves separate video+audio tracks that must be merged into one `.mp4`.
+- `cookies_from_browser` (e.g. `chrome`) hands yt-dlp your browser login
+  cookies so YouTube's "Sign in to confirm you're not a bot" wall passes.
+- The finished file is published through the same local/S3 sink as other
+  engines.
+
+```yaml
+download:
+  engine:
+    enable_video_page_detection: true
+    cookies_from_browser: ""   # chrome / firefox / edge / ...
+    yt_dlp_binary: ""          # empty = PATH lookup
+    proxy: ""                  # e.g. http://127.0.0.1:7890
+    prefer_height: 0           # shared with HLS/DASH
+```
+
+### Adaptive streaming (HLS / DASH)
+
+`.m3u8` and `.mpd` URLs are routed to a separate stream engine
+(`internal/download/hls.go`, `dash.go`, `media.go`). Format detection is by
+**content**, not extension, because signed URLs routinely hide it.
+
+- **HLS**: master → media playlist walk, `EXT-X-BYTERANGE` slicing,
+  `EXT-X-MAP` init segments, and AES-128-CBC decryption (PKCS#7 trim, IV
+  derived from the media sequence when absent).
+- **DASH**: `SegmentTemplate` (number- and time-based), `SegmentTimeline`,
+  `SegmentList`, ISO-8601 durations, `$Number%05d$` padding, and init segments.
+- **Rendition selection**: `prefer_height` picks the largest rendition that fits
+  (e.g. 720 → the 720p variant), falling back to the best available.
+- **Segments are staged on disk**, then concatenated in index order and
+  published atomically via `.part` + rename. A long stream therefore costs a
+  flat amount of memory: a 120 MiB transfer peaks at ~8 MiB of heap.
+- **Resume** reuses already-staged segments, so an interrupted stream does not
+  refetch its whole prefix.
+
+```yaml
+download:
+  engine:
+    enable_stream_detection: true
+    prefer_height: 0   # 1080 / 720 / ...; 0 = best available
+```
+
+### FTP
+
+`ftp://` URLs are routed to a segmented FTP engine
+(`internal/download/ftp.go`, `ftp_session.go`). Format routing is by URL
+scheme, not the `DownloadType` enum, because that enum is a wire-protocol
+contract shared with clients.
+
+- One **control + data connection pair per worker**: a single FTP control
+  connection serves exactly one data stream, so parallelism means multiple
+  sessions. This matches how IDM's FTP grabber works.
+- **Parallelism via `REST`**: FTP has no Range header; each connection
+  restarts the transfer at its own absolute offset and writes straight into
+  the sink at that offset.
+- `TYPE I` is forced — ASCII mode would corrupt binary payloads and silently
+  shift byte offsets, which would break segmented writes.
+- Retries with backoff, a 30s idle watchdog on the data connection, resume
+  from a validated segment table, and the same preallocation / `.part`
+  staging / no-overwrite behaviour as HTTP.
+
+```yaml
+# no extra config; ftp:// URLs work with the shared engine settings
+```
 
 ### Tuning
 
@@ -73,6 +181,9 @@ download:
     cookies: []              # ["session=abc123"]
     username: ""             # HTTP Basic Auth
     password: ""
+    # Streaming:
+    enable_stream_detection: true
+    prefer_height: 0
 ```
 
 ### Tests

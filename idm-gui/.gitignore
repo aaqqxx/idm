@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# Task-list export droppings from manual testing the 导出任务 menu.
+idm-gui-tasks.json

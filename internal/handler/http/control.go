@@ -33,8 +33,12 @@ func (s *server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parsed, err := url.ParseRequestURI(strings.TrimSpace(body.URL))
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		http.Error(w, "url must be http or https", http.StatusBadRequest)
+	scheme := ""
+	if err == nil {
+		scheme = strings.ToLower(parsed.Scheme)
+	}
+	if err != nil || parsed.Host == "" || (scheme != "http" && scheme != "https" && scheme != "ftp") {
+		http.Error(w, "url must be http, https, or ftp", http.StatusBadRequest)
 		return
 	}
 	if body.DownloadType != "" && body.DownloadType != "HTTP" {
