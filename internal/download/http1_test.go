@@ -28,6 +28,36 @@ func TestRangeTransportDisablesHTTP2(t *testing.T) {
 	_ = tls.ConnectionState{}
 }
 
+func TestSingleStreamTransportAllowsHTTP2(t *testing.T) {
+	tr := newDownloadTransport(1, 5*time.Second, true)
+	if !tr.ForceAttemptHTTP2 {
+		t.Fatal("single-stream path must allow HTTP/2")
+	}
+	if tr.TLSNextProto != nil {
+		t.Fatal("TLSNextProto must be nil so net/http can negotiate h2")
+	}
+}
+
+func TestPreferSingleStream(t *testing.T) {
+	eng := DefaultEngineConfig()
+	if !preferSingleStream(40, eng, false) {
+		t.Fatal("no-Range must prefer single stream")
+	}
+	if !preferSingleStream(500, eng, true) {
+		t.Fatal("open hosts default to single stream even with high RTT")
+	}
+	limited := eng
+	limited.HostLimited = true
+	if preferSingleStream(40, limited, true) {
+		t.Fatal("HostLimited must keep segmented mode")
+	}
+	media := eng
+	media.IsMedia = true
+	if preferSingleStream(40, media, true) {
+		t.Fatal("media must keep segmented mode")
+	}
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	h := http.Header{}
 	if d := parseRetryAfter(h); d != 0 {
@@ -95,6 +125,9 @@ func TestRejectRangeIgnoredHTTP200(t *testing.T) {
 		BufferSize:     8 * 1024,
 		MaxRetries:     2,
 		IdleTimeout:    5 * time.Second,
+		// Force segmented HTTP/1.1 so the mid-file Range→200 case is hit
+		// instead of the single-stream fast path.
+		Engine: EngineConfig{MaxConnections: 4, HardCap: 8, HostLimited: true, HostCap: 4},
 	})
 	if err == nil {
 		t.Fatal("expected failure when server ignores Range")
@@ -121,15 +154,14 @@ func TestRecoverAfter429(t *testing.T) {
 			http.Error(w, "slow down", http.StatusTooManyRequests)
 			return
 		}
-		rng := r.Header.Get("Range")
-		if rng == "" {
-			http.Error(w, "need range", http.StatusBadRequest)
-			return
+		// Single-stream fast path omits Range; segmented mode sends it.
+		if rng := r.Header.Get("Range"); rng != "" {
+			w.Header().Set("Content-Range", "bytes 0-32767/32768")
+			w.Header().Set("Content-Length", "32768")
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.WriteHeader(http.StatusOK)
 		}
-		// Serve the whole object as one 206 for simplicity.
-		w.Header().Set("Content-Range", "bytes 0-32767/32768")
-		w.Header().Set("Content-Length", "32768")
-		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()

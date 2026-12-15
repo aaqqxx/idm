@@ -45,11 +45,11 @@ func runSpeedBench(t *testing.T, url string) {
 		},
 		MinChunk:    10 * 1024,
 		MinWorkUnit: defaultMinWorkUnit,
-		IdleTimeout: 30 * time.Second,
+		IdleTimeout: 60 * time.Second,
 		MaxRetries:  8,
 		BufferSize:  defaultBufferSize,
 		UserAgent:   "idm-speed-bench",
-		DialTimeout: 15 * time.Second,
+		DialTimeout: 20 * time.Second,
 		Progress: func(p Progress) {
 			last = p
 		},
@@ -60,7 +60,11 @@ func runSpeedBench(t *testing.T, url string) {
 	}
 	mib := float64(res.Result.Size) / (1 << 20)
 	mbps := mib / elapsed.Seconds()
-	t.Logf("SPEED OK url=%s", url)
+	mode := "single-stream"
+	if res.Segments > 1 {
+		mode = "segmented"
+	}
+	t.Logf("SPEED OK url=%s mode=%s range=%v", url, mode, res.Probe.SupportsRange)
 	t.Logf("  size=%.1f MiB  segments=%d  peak=%d  retries=%d",
 		mib, res.Segments, res.Result.PeakActive, res.Result.Retries)
 	t.Logf("  elapsed=%s  avg=%.2f MiB/s  last_bps=%d",

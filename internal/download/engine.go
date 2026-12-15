@@ -594,7 +594,12 @@ func (e *Engine) fetchHTTPSegment(ctx context.Context, slot int, seg *Segment) e
 	reqOpts := e.opts.Request
 	reqOpts.UserAgent = ua
 	reqOpts.apply(req)
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	// Full-file single span: omit Range so CDNs take the curl-class path
+	// (HTTP/2, no 206 tax). Partial spans always send Range.
+	fullFile := start == 0 && e.opts.Size > 0 && end == e.opts.Size-1
+	if !fullFile {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	}
 
 	e.noteActive(1)
 	defer e.noteActive(-1)
@@ -612,10 +617,9 @@ func (e *Engine) fetchHTTPSegment(ctx context.Context, slot int, seg *Segment) e
 	case http.StatusPartialContent:
 		// Expected for a Range request.
 	case http.StatusOK:
-		// Some servers ignore Range and return the whole object as 200. That
-		// is only safe when we asked for the entire file; a mid-file 200 would
-		// overwrite earlier spans with bytes from offset 0.
-		if start != 0 || (e.opts.Size > 0 && end != e.opts.Size-1) {
+		// Plain GET of the whole object, or a server that ignored Range.
+		// Mid-file 200 would overwrite earlier spans with bytes from offset 0.
+		if !fullFile && (start != 0 || (e.opts.Size > 0 && end != e.opts.Size-1)) {
 			return fmt.Errorf("download: segment %d range ignored (HTTP 200 for bytes=%d-%d)", seg.ID, start, end)
 		}
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:

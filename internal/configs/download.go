@@ -123,7 +123,7 @@ func DefaultEngine() Engine {
 		MinWorkUnit:    1 << 20,
 		IdleTimeout:    "30s",
 		MaxRetries:     5,
-		BufferSize:     256 * 1024,
+		BufferSize:     1 << 20,
 		EnableResume:   true,
 		StateDirectory: "",
 		UserAgent:      "idm-segmented/1.0",
