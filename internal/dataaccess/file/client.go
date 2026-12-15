@@ -160,17 +160,20 @@ func (s *s3Client) Write(ctx context.Context, fileName string) (io.WriteCloser, 
 // Sink implements Client. Object stores have no random writes, so the engine
 // downloads into a local spool file and the payload is uploaded once on
 // Commit. The spool path does not clash between concurrent tasks.
-func (s *s3Client) Sink(ctx context.Context, fileName string) (download.Sink, error) {
-	tmp, err := os.CreateTemp("", "idm-spool-*")
-	if err != nil {
-		return nil, fmt.Errorf("s3 sink: create spool file: %w", err)
-	}
-	spoolPath := tmp.Name()
-	_ = tmp.Close()
+// SpoolPath is the stable local file for one object-store task. Pause and
+// resume reopen this path, so the name is the task id rather than a random
+// temp file that would discard bytes already written.
+func SpoolPath(fileName string) string {
+	return filepath.Join(os.TempDir(), "idm-spool", fileName)
+}
 
-	fs, err := download.NewFileSink(spoolPath)
+func (s *s3Client) Sink(ctx context.Context, fileName string) (download.Sink, error) {
+	spoolPath := SpoolPath(fileName)
+	fs, err := download.NewFileSinkWithOptions(spoolPath, download.FileSinkOptions{
+		Partial:     true,
+		Preallocate: true,
+	})
 	if err != nil {
-		_ = os.Remove(spoolPath)
 		return nil, err
 	}
 	return &s3Sink{
@@ -193,6 +196,7 @@ type s3Sink struct {
 	spoolPath   string
 	file        *download.FileSink
 	createdAt   time.Time
+	published   bool
 }
 
 func (s *s3Sink) WriterAt() io.WriterAt { return s.file.WriterAt() }
@@ -219,18 +223,24 @@ func (s *s3Sink) Commit(ctx context.Context) error {
 		return fmt.Errorf("s3 sink: publish: %w", err)
 	}
 	logger.With(zap.Int64("size", st.Size())).Info("published object")
+	s.published = true
 	_ = os.Remove(s.spoolPath)
 	return nil
 }
 
 func (s *s3Sink) Abort(ctx context.Context) error {
-	_ = s.file.Abort(ctx)
-	_ = os.Remove(s.spoolPath)
-	return nil
+	// Keep the spool. A paused or failed transfer resumes against the same file.
+	return s.Close()
 }
 
 func (s *s3Sink) Close() error {
-	return nil
+	if s.published || s.file == nil {
+		return nil
+	}
+	if f, ok := s.file.WriterAt().(*os.File); ok {
+		_ = f.Sync()
+	}
+	return s.file.Close()
 }
 
 // SpoolDirHint is referenced by callers that need a scratch directory next to

@@ -134,7 +134,7 @@ func InitializeStandaloneServer(configFilePath configs.ConfigFilePath) (app.Stan
 		cleanup()
 		return app.StandaloneServer{}, nil, err
 	}
-	standaloneServer, err := app.NewStandaloneServer(server, httpServer, rootConsumer, jobsCron, logger)
+	standaloneServer, err := app.NewStandaloneServer(server, httpServer, rootConsumer, jobsCron, downloadTaskLogic, logger)
 	if err != nil {
 		cleanup2()
 		cleanup()

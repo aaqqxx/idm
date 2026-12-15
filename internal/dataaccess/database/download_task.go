@@ -29,6 +29,7 @@ type DownloadTaskDataAccessor interface {
 	GetDownloadTask(ctx context.Context, downloadTaskID uint64) (DownloadTask, error)
 	GetDownloadTaskForUpdate(ctx context.Context, downloadTaskID uint64) (DownloadTask, error)
 	GetPendingDownloadTaskIDList(ctx context.Context) ([]uint64, error)
+	GetDownloadTaskIDsByStatus(ctx context.Context, downloadStatus uint16) ([]uint64, error)
 	GetDownloadTaskListOfAccount(ctx context.Context, accountID, offset, limit uint64) ([]DownloadTask, error)
 	GetDownloadTaskCountOfAccount(ctx context.Context, accountID uint64) (uint64, error)
 	UpdateDownloadTask(ctx context.Context, downloadTaskID uint64, downloadStatus uint16, metadata string) error
@@ -167,18 +168,22 @@ func (d *downloadTaskDataAccessor) UpdateDownloadTask(ctx context.Context, downl
 	return nil
 }
 
-func (d *downloadTaskDataAccessor) UpdateFailedDownloadTaskStatusToPending(ctx context.Context) error {
-	logger := utils.LoggerWithContext(ctx, d.logger)
+func (d *downloadTaskDataAccessor) GetDownloadTaskIDsByStatus(ctx context.Context, downloadStatus uint16) ([]uint64, error) {
+	logger := utils.LoggerWithContext(ctx, d.logger).With(zap.Uint16("downloadStatus", downloadStatus))
 
-	result := d.database.Model(&DownloadTask{}).Where("download_status = ?", uint16(idm.DownloadStatus_Failed)).Update("download_status", uint16(idm.DownloadStatus_Pending))
+	var downloadTaskIDs []uint64
+	result := d.database.Model(&DownloadTask{}).Where("download_status = ?", downloadStatus).Pluck("download_task_id", &downloadTaskIDs)
 	if result.Error != nil {
-		logger.With(zap.Error(result.Error)).Error("failed to update failed download task status to pending")
-		return result.Error
+		logger.With(zap.Error(result.Error)).Error("error listing download tasks by status")
+		return nil, result.Error
 	}
+	return downloadTaskIDs, nil
+}
 
-	if result.RowsAffected == 0 {
-		logger.Info("no failed task found")
-	}
+func (d *downloadTaskDataAccessor) UpdateFailedDownloadTaskStatusToPending(ctx context.Context) error {
+	// Failed tasks stay failed until the user retries them. A blanket reset
+	// would restart permanent errors such as a missing host.
+	utils.LoggerWithContext(ctx, d.logger).Debug("leaving failed download tasks for an explicit retry")
 	return nil
 }
 
