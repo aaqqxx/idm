@@ -28,12 +28,16 @@ class VerifyVideoDownloadTests(unittest.TestCase):
         cls.mod = load_module()
 
     def test_format_selector_best(self):
-        self.assertEqual(self.mod.format_selector(0), "bv*+ba/b/best")
+        self.assertEqual(self.mod.format_selector(0), "bv*+ba[language^=en]/ba/b/best")
 
     def test_format_selector_4k(self):
         got = self.mod.format_selector(2160)
-        self.assertEqual(got, "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b/best")
+        self.assertEqual(
+            got,
+            "bv*[height<=2160]+ba[language^=en]/ba/b[height<=2160]/bv*+ba[language^=en]/ba/b/best",
+        )
         self.assertNotIn("ba[height<=", got)
+        self.assertIn("ba[language^=en]", got)
 
     def test_sha256_and_report(self):
         import hashlib

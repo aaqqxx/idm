@@ -45,9 +45,17 @@ const probeRangeBytes = "bytes=0-0"
 func ProbeURL(ctx context.Context, client *http.Client, rawURL string, opts RequestOptions) (Probe, error) {
 	p := Probe{URL: rawURL}
 
-	if err := p.head(ctx, client, opts); err != nil || p.Size <= 0 || !looksRangeCapable(p) {
-		// HEAD is unreliable: many servers omit Accept-Ranges, some reject HEAD
-		// outright. Fall back to the one-byte ranged GET.
+	headErr := p.head(ctx, client, opts)
+	switch {
+	case headErr == nil && p.Size > 0 && looksRangeCapable(p):
+		// Fast path: HEAD already proved size + Range.
+	case headErr == nil && p.Size > 0:
+		// Size is known but Accept-Ranges was missing. Skipping the ranged
+		// probe saves a full RTT on CDNs like Cloudflare speed tests; a false
+		// negative only forces single-stream mode, never corruption.
+		p.SupportsRange = false
+	default:
+		// HEAD failed or omitted Content-Length: fall back to one-byte Range.
 		if err := p.rangedProbe(ctx, client, opts); err != nil {
 			return Probe{}, err
 		}

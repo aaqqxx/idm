@@ -35,11 +35,12 @@ func TestURLLooksLikeVideoPage(t *testing.T) {
 
 func TestFormatSelector(t *testing.T) {
 	got := FormatSelector(0)
-	if got != "bv*+ba/b/best" {
-		t.Fatalf("FormatSelector(0) = %q", got)
+	want := "bv*+ba[language^=en]/ba/b/best"
+	if got != want {
+		t.Fatalf("FormatSelector(0) = %q, want %q", got, want)
 	}
 	got = FormatSelector(720)
-	want := "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b/best"
+	want = "bv*[height<=720]+ba[language^=en]/ba/b[height<=720]/bv*+ba[language^=en]/ba/b/best"
 	if got != want {
 		t.Fatalf("FormatSelector(720) = %q, want %q", got, want)
 	}

@@ -40,11 +40,13 @@ def ffmpeg_available() -> bool:
 def _format_selector(prefer_height: int) -> str:
     # Height filters apply only to video. Tagging audio with [height<=N]
     # makes the first merge candidate fail and can strand yt-dlp on a low
-    # progressive mux even when higher separate tracks exist.
+    # progressive mux even when higher separate tracks exist. Prefer English
+    # audio when present, otherwise any bestaudio.
+    audio = "ba[language^=en]/ba"
     if prefer_height:
         h = f"[height<={prefer_height}]"
-        return f"bv*{h}+ba/b{h}/bv*+ba/b/best"
-    return "bv*+ba/b/best"
+        return f"bv*{h}+{audio}/b{h}/bv*+{audio}/b/best"
+    return f"bv*+{audio}/b/best"
 
 
 class YtDlpDownloader:

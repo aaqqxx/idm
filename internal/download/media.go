@@ -108,7 +108,7 @@ func RunMedia(ctx context.Context, opts MediaOptions) (MediaResult, error) {
 		opts.Connections = 32
 	}
 	if opts.BufferSize <= 0 {
-		opts.BufferSize = 128 * 1024
+		opts.BufferSize = defaultBufferSize
 	}
 	if opts.IdleTimeout <= 0 {
 		opts.IdleTimeout = 30 * time.Second

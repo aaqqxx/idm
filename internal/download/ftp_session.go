@@ -113,7 +113,7 @@ func RunFTP(ctx context.Context, opts FTPOptions) (FTPResult, error) {
 		opts.MinChunk = 10 * 1024
 	}
 	if opts.MinWorkUnit < opts.MinChunk {
-		opts.MinWorkUnit = 256 * 1024
+		opts.MinWorkUnit = defaultMinWorkUnit
 	}
 	if opts.HardCap <= 0 {
 		opts.HardCap = 32
@@ -125,7 +125,7 @@ func RunFTP(ctx context.Context, opts FTPOptions) (FTPResult, error) {
 		opts.MaxRetries = 5
 	}
 	if opts.BufferSize <= 0 {
-		opts.BufferSize = 128 * 1024
+		opts.BufferSize = defaultBufferSize
 	}
 	if opts.DialTimeout <= 0 {
 		opts.DialTimeout = 15 * time.Second

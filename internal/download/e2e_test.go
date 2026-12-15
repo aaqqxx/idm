@@ -111,14 +111,20 @@ func TestRunSessionEndToEnd(t *testing.T) {
 		SavePath:       savePath,
 		StateDir:       filepath.Join(dir, "ckpt"),
 		EnableResume:   true,
-		Engine:         EngineConfig{MaxConnections: 8, HardCap: 32},
-		MinChunk:       64 * 1024,
-		MinWorkUnit:    256 * 1024,
-		IdleTimeout:    5 * time.Second,
-		MaxRetries:     3,
-		BufferSize:     64 * 1024,
-		UserAgent:      "test-agent",
-		DialTimeout:    5 * time.Second,
+		Engine: EngineConfig{
+			MaxConnections: 8,
+			HardCap:        32,
+			// Keep segmented mode even on a local fat-pipe probe.
+			HostLimited: true,
+			HostCap:     8,
+		},
+		MinChunk:    64 * 1024,
+		MinWorkUnit: 256 * 1024,
+		IdleTimeout: 5 * time.Second,
+		MaxRetries:  3,
+		BufferSize:  64 * 1024,
+		UserAgent:   "test-agent",
+		DialTimeout: 5 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("RunSession: %v", err)
@@ -159,12 +165,17 @@ func TestRunSessionResumeAfterInterrupt(t *testing.T) {
 		SavePath:     savePath,
 		StateDir:     stateDir,
 		EnableResume: true,
-		Engine:       EngineConfig{MaxConnections: 4, HardCap: 32},
-		MinChunk:     32 * 1024,
-		MinWorkUnit:  128 * 1024,
-		IdleTimeout:  2 * time.Second,
-		MaxRetries:   2,
-		BufferSize:   32 * 1024,
+		Engine: EngineConfig{
+			MaxConnections: 4,
+			HardCap:        32,
+			HostLimited:    true,
+			HostCap:        4,
+		},
+		MinChunk:    32 * 1024,
+		MinWorkUnit: 128 * 1024,
+		IdleTimeout: 2 * time.Second,
+		MaxRetries:  2,
+		BufferSize:  32 * 1024,
 	}
 
 	// First attempt: cancel quickly so a checkpoint is written.

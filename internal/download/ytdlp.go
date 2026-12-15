@@ -114,12 +114,14 @@ func DenoAvailable() bool {
 // single muxed stream. Height filters apply only to video — tagging audio
 // with [height<=N] makes the first merge candidate fail and can strand the
 // selector on a low progressive mux (e.g. 360p) even when 720p tracks exist.
+// English (or en-*) audio is preferred when present; otherwise any bestaudio.
 func FormatSelector(preferHeight int) string {
+	const audio = "ba[language^=en]/ba"
 	if preferHeight > 0 {
 		h := fmt.Sprintf("[height<=%d]", preferHeight)
-		return fmt.Sprintf("bv*%s+ba/b%s/bv*+ba/b/best", h, h)
+		return fmt.Sprintf("bv*%s+%s/b%s/bv*+%s/b/best", h, audio, h, audio)
 	}
-	return "bv*+ba/b/best"
+	return fmt.Sprintf("bv*+%s/b/best", audio)
 }
 
 // SingleStreamSelector is used when ffmpeg is missing: only a single muxed

@@ -2,11 +2,13 @@ package download
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -86,20 +88,38 @@ type SessionResult struct {
 	Segments int
 }
 
-// newBoundedTransport builds a transport that keeps parallelism honest: without
-// MaxConnsPerHost the pool would silently serialise on the shared default
-// transport's idle connection limit.
-func newBoundedTransport(maxConns int) *http.Transport {
+// defaultMinWorkUnit mirrors aria2's typical min-split-size (1 MiB): smaller
+// slices waste round-trips without raising throughput on CDN edges.
+const defaultMinWorkUnit = 1 << 20
+
+// defaultBufferSize feeds multi-connection Range workers without excess RAM.
+const defaultBufferSize = 1 << 20
+
+// singleStreamBufferSize is used for the curl-class single-stream path where
+// one connection should saturate a fat pipe.
+const singleStreamBufferSize = 2 << 20
+
+// newDownloadTransport builds the HTTP stack for a download.
+//
+// allowHTTP2 must only be true for single-connection transfers. Multi-connection
+// Range downloads keep HTTP/1.1: one H2 socket multiplexing every Range stream
+// triggers CDN stream rate-limits (OVH 429 hangs). aria2/IDM stay on HTTP/1.1
+// for the same reason — one TCP socket per connection keeps parallelism real.
+func newDownloadTransport(maxConns int, dialTimeout time.Duration, allowHTTP2 bool) *http.Transport {
 	if maxConns < 1 {
 		maxConns = 1
 	}
-	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
+	if dialTimeout <= 0 {
+		dialTimeout = 15 * time.Second
+	}
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+		Control:   enlargeSocketBuffers,
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
 		MaxIdleConns:          maxConns * 2,
 		MaxIdleConnsPerHost:   maxConns,
 		MaxConnsPerHost:       maxConns,
@@ -107,49 +127,80 @@ func newBoundedTransport(maxConns int) *http.Transport {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
-		// Media and Range payloads must not be transparently decompressed,
-		// otherwise byte offsets stop matching the remote resource.
+		// Payloads must not be transparently decompressed, otherwise byte
+		// offsets stop matching the remote resource.
 		DisableCompression: true,
+		WriteBufferSize:    64 << 10,
+		ReadBufferSize:     64 << 10,
 	}
+	if allowHTTP2 {
+		// Let net/http negotiate h2 via ALPN — matches curl's single-stream path.
+		tr.ForceAttemptHTTP2 = true
+	} else {
+		tr.ForceAttemptHTTP2 = false
+		// Empty map disables automatic HTTP/2 so ALPN cannot re-enable h2.
+		tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	}
+	return tr
+}
+
+// enlargeSocketBuffers raises SO_RCVBUF/SO_SNDBUF best-effort so a saturated
+// link spends less time in recv syscalls. Failures are ignored: some sandboxes
+// cap the buffer size.
+func enlargeSocketBuffers(network, address string, c syscall.RawConn) error {
+	_ = network
+	_ = address
+	_ = c.Control(func(fd uintptr) {
+		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4<<20)
+		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1<<20)
+	})
+	return nil
+}
+
+// newRangeTransport is the multi-connection (HTTP/1.1) transport.
+func newRangeTransport(maxConns int, dialTimeout time.Duration) *http.Transport {
+	return newDownloadTransport(maxConns, dialTimeout, false)
+}
+
+// newBoundedTransport builds a transport that keeps parallelism honest: without
+// MaxConnsPerHost the pool would silently serialise on the shared default
+// transport's idle connection limit.
+func newBoundedTransport(maxConns int) *http.Transport {
+	return newDownloadTransport(maxConns, 15*time.Second, maxConns <= 1)
 }
 
 // newHTTPClient builds the per-download client. A dedicated client (rather
 // than http.DefaultClient) lets every connection carry its own idle pool entry
 // so that MaxConnsPerHost actually bounds parallelism instead of serialising
 // on the shared default transport.
-func newHTTPClient(cfg SessionConfig, parallelism int) *http.Client {
+func newHTTPClient(cfg SessionConfig, parallelism int, allowHTTP2 bool) *http.Client {
 	dial := cfg.DialTimeout
 	if dial <= 0 {
 		dial = 15 * time.Second
 	}
-	maxConns := parallelism
-	if maxConns < 1 {
-		maxConns = 1
+	if parallelism > 1 {
+		allowHTTP2 = false
 	}
-
-	tr := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   dial,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          maxConns * 2,
-		MaxIdleConnsPerHost:   maxConns,
-		MaxConnsPerHost:       maxConns,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
-		// Range downloads must not be transparently decompressed, otherwise
-		// the byte offsets stop matching the remote file.
-		DisableCompression: true,
-	}
-
 	return &http.Client{
-		Transport: tr,
+		Transport: newDownloadTransport(parallelism, dial, allowHTTP2),
 		Timeout:   0, // managed per-connection via context and idle watchdog
 	}
+}
+
+// preferSingleStream reports whether one H2/TCP stream should beat multi-conn
+// Range fan-out. Default is single-stream (curl-class): multi-conn HTTP/1.1 is
+// reserved for HostLimited / media hosts that throttle per connection. A fast
+// CDN with high RTT still saturates one stream — fanning out there mostly
+// buys TLS handshakes and 429 storms (OVH).
+func preferSingleStream(probeMS int64, engine EngineConfig, supportsRange bool) bool {
+	_ = probeMS
+	if !supportsRange {
+		return true
+	}
+	if engine.HostLimited || engine.IsMedia {
+		return false
+	}
+	return true
 }
 
 // RunSession performs a complete segmented download: probe, plan, resume or
@@ -186,7 +237,7 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 	}
 	minUnit := cfg.MinWorkUnit
 	if minUnit < minChunk {
-		minUnit = 256 * 1024
+		minUnit = defaultMinWorkUnit
 	}
 	idle := cfg.IdleTimeout
 	if idle <= 0 {
@@ -198,7 +249,7 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 	}
 	bufSize := cfg.BufferSize
 	if bufSize <= 0 {
-		bufSize = 128 * 1024
+		bufSize = defaultBufferSize
 	}
 	ua := cfg.UserAgent
 	if ua == "" {
@@ -215,7 +266,8 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 		return SessionResult{}, err
 	}
 
-	client := newHTTPClient(cfg, engine.MaxConnections)
+	// Probe over HTTP/1.1: capability negotiation must not depend on H2.
+	client := newHTTPClient(cfg, engine.MaxConnections, false)
 
 	// Probe first: size, Range support, and validators. The probe round-trip
 	// also seeds the growth policy: a fast handshake authorises a burst ramp.
@@ -299,9 +351,21 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 		defer closer.Close()
 	}
 
-	// A non-range-capable server forces a single ordered connection.
-	if !probe.SupportsRange {
+	// Single-stream fast path: no Range, fat-pipe CDN, or explicit 1-conn.
+	// Skip fat-pipe collapse when resuming a multi-span checkpoint — those
+	// spans still need Range fan-out on HTTP/1.1.
+	single := !probe.SupportsRange ||
+		(table == nil && preferSingleStream(probeMS, engine, probe.SupportsRange))
+	if single {
 		initial = 1
+		engine.MaxConnections = 1
+		engine.HardCap = 1
+		if bufSize < singleStreamBufferSize {
+			bufSize = singleStreamBufferSize
+		}
+		client = newHTTPClient(cfg, 1, true)
+	} else {
+		client = newHTTPClient(cfg, engine.MaxConnections, false)
 	}
 
 	eng, err := NewEngine(Options{

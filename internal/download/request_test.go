@@ -158,7 +158,12 @@ func TestAuthSurvivesSegmentedWorkers(t *testing.T) {
 	res, err := RunSession(context.Background(), SessionConfig{
 		URL:      srv.URL + "/gated.bin",
 		SavePath: savePath,
-		Engine:   EngineConfig{MaxConnections: 4, HardCap: 8},
+		Engine: EngineConfig{
+			MaxConnections: 4,
+			HardCap:        8,
+			HostLimited:    true,
+			HostCap:        4,
+		},
 		MinChunk: 64 * 1024,
 		Request: RequestOptions{
 			Referer:  "https://example.com/page",
