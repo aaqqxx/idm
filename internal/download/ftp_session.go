@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -131,9 +132,13 @@ func RunFTP(ctx context.Context, opts FTPOptions) (FTPResult, error) {
 		opts.DialTimeout = 15 * time.Second
 	}
 
+	// ftps:// means explicit TLS (AUTH TLS) before login. The plain ftp://
+	// path stays cleartext.
+	explicitTLS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(opts.URL)), "ftps://")
+
 	// Probe the size on a throwaway connection: FTP has no HEAD, so SIZE is
 	// the equivalent probe.
-	size, err := ftpProbeSize(ctx, addr, user, pass, path, opts.DialTimeout)
+	size, err := ftpProbeSize(ctx, addr, user, pass, path, host, opts.DialTimeout, explicitTLS)
 	if err != nil {
 		return FTPResult{}, fmt.Errorf("ftp: probe size: %w", err)
 	}
@@ -198,15 +203,17 @@ func RunFTP(ctx context.Context, opts FTPOptions) (FTPResult, error) {
 	}
 
 	f := &ftpFetcher{
-		addr:  addr,
-		user:  user,
-		pass:  pass,
-		path:  path,
-		sink:  sink,
-		opts:  opts,
-		peak:  &atomic.Int64{},
-		live:  &atomic.Int64{},
-		throt: opts.Throttle,
+		addr:        addr,
+		user:        user,
+		pass:        pass,
+		path:        path,
+		serverName:  host,
+		explicitTLS: explicitTLS,
+		sink:        sink,
+		opts:        opts,
+		peak:        &atomic.Int64{},
+		live:        &atomic.Int64{},
+		throt:       opts.Throttle,
 	}
 
 	eng := NewEngineWithFetcher(EngineOptions{
@@ -262,8 +269,8 @@ func RunFTP(ctx context.Context, opts FTPOptions) (FTPResult, error) {
 	}, nil
 }
 
-func ftpProbeSize(ctx context.Context, addr, user, pass, path string, timeout time.Duration) (int64, error) {
-	c, err := DialFTP(ctx, addr, user, pass, timeout)
+func ftpProbeSize(ctx context.Context, addr, user, pass, path, serverName string, timeout time.Duration, explicitTLS bool) (int64, error) {
+	c, err := dialControl(ctx, addr, user, pass, serverName, timeout, explicitTLS)
 	if err != nil {
 		return 0, err
 	}
@@ -271,15 +278,24 @@ func ftpProbeSize(ctx context.Context, addr, user, pass, path string, timeout ti
 	return c.Size(path)
 }
 
+func dialControl(ctx context.Context, addr, user, pass, serverName string, timeout time.Duration, explicitTLS bool) (*FTPClient, error) {
+	if explicitTLS {
+		return DialFTPS(ctx, addr, user, pass, serverName, timeout)
+	}
+	return DialFTP(ctx, addr, user, pass, timeout)
+}
+
 // ftpFetcher is the FTP transport plugged into the shared segment scheduler.
 type ftpFetcher struct {
-	addr  string
-	user  string
-	pass  string
-	path  string
-	sink  Sink
-	opts  FTPOptions
-	throt *Throttle
+	addr        string
+	user        string
+	pass        string
+	path        string
+	serverName  string
+	explicitTLS bool
+	sink        Sink
+	opts        FTPOptions
+	throt       *Throttle
 
 	peak *atomic.Int64
 	live *atomic.Int64
@@ -306,7 +322,7 @@ func (f *ftpFetcher) fetch(ctx context.Context, slot int, seg *Segment) error {
 	}
 	defer f.live.Add(-1)
 
-	c, err := DialFTP(ctx, f.addr, f.user, f.pass, f.opts.DialTimeout)
+	c, err := dialControl(ctx, f.addr, f.user, f.pass, f.serverName, f.opts.DialTimeout, f.explicitTLS)
 	if err != nil {
 		return err
 	}

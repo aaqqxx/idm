@@ -235,10 +235,11 @@
 
   .options {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
 
-    input {
-      flex: 1;
+    input, select {
+      flex: 1 1 180px;
       min-width: 0;
       border-radius: 12px;
       border: 1px solid #2a384e;
@@ -247,6 +248,15 @@
       padding: 12px;
       font: inherit;
     }
+  }
+
+  .proxy {
+    border-radius: 12px;
+    border: 1px solid #2a384e;
+    background: #0c121c;
+    color: #e7eef8;
+    padding: 12px;
+    font: inherit;
   }
 
   textarea {
@@ -259,6 +269,12 @@
     padding: 12px;
     font: inherit;
   }
+}
+
+.kind {
+  color: #7eb6ff;
+  font-size: 12px;
+  letter-spacing: 0.04em;
 }
 
 .modalActions {

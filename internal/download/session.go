@@ -60,6 +60,10 @@ type SessionConfig struct {
 	// connections. Zero means unlimited.
 	MaxBytesPerSecond int64
 
+	// Proxy is an HTTP, HTTPS, or SOCKS URL for this transfer. Empty uses
+	// the process environment (HTTP_PROXY / HTTPS_PROXY / NO_PROXY).
+	Proxy string
+
 	// NoOverwrite keeps an existing file intact by picking a unique name
 	// instead of replacing it. Default behaviour (false) is to replace.
 	NoOverwrite bool
@@ -89,11 +93,11 @@ type SessionResult struct {
 // newBoundedTransport builds a transport that keeps parallelism honest: without
 // MaxConnsPerHost the pool would silently serialise on the shared default
 // transport's idle connection limit.
-func newBoundedTransport(maxConns int) *http.Transport {
+func newBoundedTransport(maxConns int, proxyRaw string) *http.Transport {
 	if maxConns < 1 {
 		maxConns = 1
 	}
-	return &http.Transport{
+	tr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   15 * time.Second,
@@ -111,6 +115,8 @@ func newBoundedTransport(maxConns int) *http.Transport {
 		// otherwise byte offsets stop matching the remote resource.
 		DisableCompression: true,
 	}
+	_ = configureProxy(tr, proxyRaw, 15*time.Second)
+	return tr
 }
 
 // newHTTPClient builds the per-download client. A dedicated client (rather
@@ -145,6 +151,7 @@ func newHTTPClient(cfg SessionConfig, parallelism int) *http.Client {
 		// the byte offsets stop matching the remote file.
 		DisableCompression: true,
 	}
+	_ = configureProxy(tr, cfg.Proxy, dial)
 
 	return &http.Client{
 		Transport: tr,
