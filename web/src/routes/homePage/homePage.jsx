@@ -89,6 +89,14 @@ function percentOf(task, meta) {
   return 0;
 }
 
+const URL_SCHEMES = ["http:", "https:", "ftp:", "ftps:"];
+const PROXY_SCHEMES = ["http:", "https:", "socks5:", "socks5h:"];
+const VIDEO_HOSTS = [
+  "youtube.com", "youtu.be", "vimeo.com", "dailymotion.com", "dai.ly",
+  "bilibili.com", "b23.tv", "youku.com", "iqiyi.com", "tiktok.com",
+  "twitter.com", "x.com", "twitch.tv", "soundcloud.com",
+];
+
 function splitUrls(raw) {
   const seen = new Set();
   const urls = [];
@@ -101,6 +109,42 @@ function splitUrls(raw) {
   return urls.slice(0, 20);
 }
 
+function acceptedURL(raw) {
+  try {
+    const parsed = new URL(raw);
+    return Boolean(parsed.hostname) && URL_SCHEMES.includes(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
+function acceptedProxy(raw) {
+  const value = raw.trim();
+  if (!value) return true;
+  try {
+    const parsed = new URL(value);
+    return Boolean(parsed.hostname) && PROXY_SCHEMES.includes(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
+function kindOf(raw) {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "ftp:") return "FTP";
+    if (parsed.protocol === "ftps:") return "FTPS";
+    const path = parsed.pathname.toLowerCase();
+    if (path.endsWith(".m3u8") || path.endsWith(".m3u")) return "HLS";
+    if (path.endsWith(".mpd")) return "DASH";
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (VIDEO_HOSTS.some((name) => host === name || host.endsWith(`.${name}`))) return "视频";
+  } catch {
+    return "";
+  }
+  return "HTTP";
+}
+
 function HomePage() {
   const { currentUser } = useContext(AuthContext);
   const [downloadTaskList, setDownloadTaskList] = useState([]);
@@ -110,6 +154,9 @@ function HomePage() {
   const [urls, setUrls] = useState("");
   const [rateKbps, setRateKbps] = useState("");
   const [connections, setConnections] = useState("");
+  const [preferHeight, setPreferHeight] = useState("");
+  const [proxy, setProxy] = useState("");
+  const [cookiesFromBrowser, setCookiesFromBrowser] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -177,6 +224,16 @@ function HomePage() {
     if (Number.isFinite(conns) && conns > 0) {
       body.maxConnections = Math.round(conns);
     }
+    const height = Number(preferHeight);
+    if (Number.isFinite(height) && height > 0) {
+      body.preferHeight = height;
+    }
+    if (proxy.trim()) {
+      body.proxy = proxy.trim();
+    }
+    if (cookiesFromBrowser) {
+      body.cookiesFromBrowser = cookiesFromBrowser;
+    }
     return fetch("/api/v1/tasks", {
       method: "POST",
       credentials: "include",
@@ -190,7 +247,17 @@ function HomePage() {
     const batch = splitUrls(urls);
     if (batch.length === 0) {
       setError(true);
-      setMessage("请每行粘贴一个 http 或 https 链接。");
+      setMessage("请每行粘贴一个 http、https、ftp 或 ftps 链接。");
+      return;
+    }
+    if (batch.some((url) => !acceptedURL(url))) {
+      setError(true);
+      setMessage("只接受 http、https、ftp、ftps 链接。");
+      return;
+    }
+    if (!acceptedProxy(proxy)) {
+      setError(true);
+      setMessage("代理要写成 http、https、socks5 或 socks5h 地址。");
       return;
     }
     setSubmitting(true);
@@ -318,6 +385,7 @@ function HomePage() {
                 <div className="taskMain">
                   <div className="taskTitle">
                     <strong>{displayName(task, meta)}</strong>
+                    {kindOf(task.url) && <span className="kind">{kindOf(task.url)}</span>}
                     <span className={`badge badge-${status}`}>{statusLabel(status)}</span>
                   </div>
                   <p className="url" title={task.url}>{task.url}</p>
@@ -333,6 +401,9 @@ function HomePage() {
                     {status === "Downloading" && <span>{formatSpeed(meta["speed-bps"])}</span>}
                     {status === "Downloading" && eta && <span>剩余 {eta}</span>}
                     {Number(meta["max-bytes-per-second"]) > 0 && <span>限速 {formatSpeed(meta["max-bytes-per-second"])}</span>}
+                    {Number(meta["prefer-height"]) > 0 && <span>画质 {meta["prefer-height"]}p</span>}
+                    {meta.proxy ? <span>代理</span> : null}
+                    {meta["cookies-from-browser"] ? <span>Cookie {meta["cookies-from-browser"]}</span> : null}
                     {meta.active ? <span>{meta.active} 连接</span> : null}
                     {meta.segments ? <span>{meta.segments} 分段</span> : null}
                     {meta.error ? <span className="errorText">{String(meta.error)}</span> : null}
@@ -367,7 +438,7 @@ function HomePage() {
             onSubmit={handleSubmit}
           >
             <h2>新建下载</h2>
-            <p>每行一个链接，一次最多 20 个。只接受 http 和 https。限速和连接数对这一批都生效。</p>
+            <p>每行一个链接，一次最多 20 个。http、https、ftp、ftps 都可以，m3u8、mpd 和视频页会走对应引擎。下面的选项对这一批都生效。</p>
             <div className="options">
               <input
                 type="number"
@@ -386,11 +457,42 @@ function HomePage() {
                 value={connections}
                 onChange={(event) => setConnections(event.target.value)}
               />
+              <select value={preferHeight} onChange={(event) => setPreferHeight(event.target.value)} aria-label="画质">
+                <option value="">画质自动</option>
+                <option value="2160">2160p</option>
+                <option value="1080">1080p</option>
+                <option value="720">720p</option>
+                <option value="480">480p</option>
+                <option value="360">360p</option>
+              </select>
+              <select value={cookiesFromBrowser} onChange={(event) => setCookiesFromBrowser(event.target.value)} aria-label="浏览器 Cookie">
+                <option value="">不用浏览器 Cookie</option>
+                <option value="chrome">Chrome</option>
+                <option value="firefox">Firefox</option>
+                <option value="edge">Edge</option>
+                <option value="chromium">Chromium</option>
+                <option value="brave">Brave</option>
+                <option value="safari">Safari</option>
+              </select>
             </div>
+            <input
+              className="proxy"
+              value={proxy}
+              onChange={(event) => {
+                setProxy(event.target.value);
+                setMessage("");
+                setError(false);
+              }}
+              placeholder="代理，例如 http://127.0.0.1:7890，留空直连"
+            />
             <textarea
               value={urls}
-              onChange={(event) => setUrls(event.target.value)}
-              placeholder={"https://example.com/file.zip\nhttps://example.com/other.iso"}
+              onChange={(event) => {
+                setUrls(event.target.value);
+                setMessage("");
+                setError(false);
+              }}
+              placeholder={"https://example.com/file.zip\nftp://files.example/a.bin\nhttps://www.youtube.com/watch?v=abc"}
               rows={8}
               required
             />

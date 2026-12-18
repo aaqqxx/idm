@@ -35,11 +35,14 @@ var (
 )
 
 type CreateDownloadTaskInput struct {
-	Token             string
-	Type              idm.DownloadType
-	URL               string
-	MaxConnections    int
-	MaxBytesPerSecond int64
+	Token              string
+	Type               idm.DownloadType
+	URL                string
+	MaxConnections     int
+	MaxBytesPerSecond  int64
+	PreferHeight       int
+	Proxy              string
+	CookiesFromBrowser string
 }
 
 type CreateDownloadTaskOutput struct {
@@ -171,6 +174,9 @@ func (d *downloadTaskLogic) CreateDownloadTask(ctx context.Context, in CreateDow
 	if in.MaxBytesPerSecond < 0 {
 		in.MaxBytesPerSecond = 0
 	}
+	if in.PreferHeight < 144 || in.PreferHeight > 4320 {
+		in.PreferHeight = 0
+	}
 
 	account, err := d.accountDataAccessor.GetAccountByID(ctx, accountID)
 	if err != nil {
@@ -182,7 +188,13 @@ func (d *downloadTaskLogic) CreateDownloadTask(ctx context.Context, in CreateDow
 	txErr := d.database.Transaction(func(tx *gorm.DB) error {
 		var err error
 
-		opt := taskOptions{MaxConnections: in.MaxConnections, MaxBytesPerSecond: in.MaxBytesPerSecond}
+		opt := taskOptions{
+			MaxConnections:     in.MaxConnections,
+			MaxBytesPerSecond:  in.MaxBytesPerSecond,
+			PreferHeight:       in.PreferHeight,
+			Proxy:              strings.TrimSpace(in.Proxy),
+			CookiesFromBrowser: strings.ToLower(strings.TrimSpace(in.CookiesFromBrowser)),
+		}
 		createdDownloadTask, err = d.downloadTaskDataAccessor.WithDatabaseTransaction(tx).CreateDownloadTask(ctx, database.DownloadTask{
 			OfAccountID:    accountID,
 			DownloadType:   uint16(in.Type),
@@ -462,17 +474,7 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 
 	opt := taskOptionsFromMetadata(downloadTask.Metadata)
 	cfg := d.downloadConfig
-	eng := cfg.Engine.Normalize()
-	if opt.MaxConnections > 0 {
-		eng.MaxConnections = opt.MaxConnections
-		if eng.HardCap > 0 && eng.MaxConnections > eng.HardCap {
-			eng.MaxConnections = eng.HardCap
-		}
-	}
-	if opt.MaxBytesPerSecond > 0 {
-		eng.MaxBytesPerSecond = opt.MaxBytesPerSecond
-	}
-	cfg.Engine = eng
+	cfg.Engine = opt.apply(cfg.Engine.Normalize())
 
 	runCtx, cancel := context.WithCancel(ctx)
 	handle := &runHandle{cancel: cancel}
@@ -522,8 +524,8 @@ func (d *downloadTaskLogic) ExecuteDownloadTask(ctx context.Context, in ExecuteD
 	// enum is a wire-protocol contract shared with clients, so extending it
 	// would require regenerating descriptors, gateway code, and the OpenAPI
 	// document together. The scheme is unambiguous anyway.
-	// cfg already carries this task's connection and rate limits.
-	isFTP := strings.HasPrefix(strings.ToLower(downloadTask.DownloadURL), "ftp://")
+	// cfg already carries this task's connection, rate, height, proxy, and cookies.
+	isFTP := isFTPURL(downloadTask.DownloadURL)
 
 	var downloader Downloader
 	switch {
