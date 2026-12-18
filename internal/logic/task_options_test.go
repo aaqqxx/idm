@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/maxuanquang/idm/internal/configs"
 	"github.com/maxuanquang/idm/internal/download"
 )
 
@@ -26,6 +27,30 @@ func TestMergeMetadataKeepsLimits(t *testing.T) {
 	}
 	if obj["error"] != "boom" || obj[metaKeyMaxConnections] != float64(2) || obj["completed"] != float64(10) {
 		t.Fatalf("merged = %s", merged)
+	}
+}
+
+func TestIsFTPURL(t *testing.T) {
+	if !isFTPURL("ftp://files.example/a.bin") || !isFTPURL("FTPS://Files.Example/a.bin") {
+		t.Fatal("ftp and ftps should route to the ftp engine")
+	}
+	if isFTPURL("https://example.com/a.m3u8") || isFTPURL("not a url") {
+		t.Fatal("http and junk are not ftp")
+	}
+}
+
+func TestApplyTaskOptionsKeepsDefaults(t *testing.T) {
+	base := configs.DefaultEngine().Normalize()
+	eng := taskOptions{
+		PreferHeight:       720,
+		Proxy:              "http://127.0.0.1:7890",
+		CookiesFromBrowser: "Chrome",
+	}.apply(base)
+	if eng.PreferHeight != 720 || eng.Proxy != "http://127.0.0.1:7890" || eng.CookiesFromBrowser != "chrome" {
+		t.Fatalf("applied = %+v", eng)
+	}
+	if eng.MaxConnections != base.MaxConnections {
+		t.Fatalf("default connections changed: %d", eng.MaxConnections)
 	}
 }
 

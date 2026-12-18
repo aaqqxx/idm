@@ -15,10 +15,18 @@ import (
 )
 
 type createTaskBody struct {
-	DownloadType      string `json:"downloadType"`
-	URL               string `json:"url"`
-	MaxConnections    int    `json:"maxConnections"`
-	MaxBytesPerSecond int64  `json:"maxBytesPerSecond"`
+	DownloadType       string `json:"downloadType"`
+	URL                string `json:"url"`
+	MaxConnections     int    `json:"maxConnections"`
+	MaxBytesPerSecond  int64  `json:"maxBytesPerSecond"`
+	PreferHeight       int    `json:"preferHeight"`
+	Proxy              string `json:"proxy"`
+	CookiesFromBrowser string `json:"cookiesFromBrowser"`
+}
+
+var cookieBrowsers = map[string]struct{}{
+	"firefox": {}, "chrome": {}, "edge": {}, "chromium": {},
+	"brave": {}, "opera": {}, "vivaldi": {}, "safari": {},
 }
 
 func (s *server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -32,34 +40,21 @@ func (s *server) createTask(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	parsed, err := url.ParseRequestURI(strings.TrimSpace(body.URL))
-	scheme := ""
-	if err == nil {
-		scheme = strings.ToLower(parsed.Scheme)
-	}
-	if err != nil || parsed.Host == "" || (scheme != "http" && scheme != "https" && scheme != "ftp") {
-		http.Error(w, "url must be http, https, or ftp", http.StatusBadRequest)
-		return
-	}
-	if body.DownloadType != "" && body.DownloadType != "HTTP" {
-		http.Error(w, "only HTTP downloads are supported", http.StatusBadRequest)
-		return
-	}
-	if body.MaxConnections < 0 || body.MaxConnections > 32 {
-		http.Error(w, "maxConnections must be from 1 to 32", http.StatusBadRequest)
-		return
-	}
-	if body.MaxBytesPerSecond < 0 {
-		http.Error(w, "maxBytesPerSecond must be zero or positive", http.StatusBadRequest)
+	parsed, err := parseCreateTask(body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
 	out, err := s.tasks.CreateDownloadTask(r.Context(), logic.CreateDownloadTaskInput{
-		Token:             token,
-		Type:              idm.DownloadType_HTTP,
-		URL:               parsed.String(),
-		MaxConnections:    body.MaxConnections,
-		MaxBytesPerSecond: body.MaxBytesPerSecond,
+		Token:              token,
+		Type:               idm.DownloadType_HTTP,
+		URL:                parsed.URL,
+		MaxConnections:     parsed.MaxConnections,
+		MaxBytesPerSecond:  parsed.MaxBytesPerSecond,
+		PreferHeight:       parsed.PreferHeight,
+		Proxy:              parsed.Proxy,
+		CookiesFromBrowser: parsed.CookiesFromBrowser,
 	})
 	if err != nil {
 		writeAPIError(w, err)
@@ -74,6 +69,68 @@ func (s *server) createTask(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(blob)
 }
+
+type parsedCreateTask struct {
+	URL                string
+	MaxConnections     int
+	MaxBytesPerSecond  int64
+	PreferHeight       int
+	Proxy              string
+	CookiesFromBrowser string
+}
+
+func parseCreateTask(body createTaskBody) (parsedCreateTask, error) {
+	parsed, err := url.ParseRequestURI(strings.TrimSpace(body.URL))
+	scheme := ""
+	if err == nil {
+		scheme = strings.ToLower(parsed.Scheme)
+	}
+	if err != nil || parsed.Host == "" || (scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps") {
+		return parsedCreateTask{}, errString("url must be http, https, ftp, or ftps")
+	}
+	if body.DownloadType != "" && body.DownloadType != "HTTP" {
+		return parsedCreateTask{}, errString("only HTTP downloads are supported")
+	}
+	if body.MaxConnections < 0 || body.MaxConnections > 32 {
+		return parsedCreateTask{}, errString("maxConnections must be from 1 to 32")
+	}
+	if body.MaxBytesPerSecond < 0 {
+		return parsedCreateTask{}, errString("maxBytesPerSecond must be zero or positive")
+	}
+	if body.PreferHeight != 0 && (body.PreferHeight < 144 || body.PreferHeight > 4320) {
+		return parsedCreateTask{}, errString("preferHeight must be 0 or from 144 to 4320")
+	}
+	proxy := strings.TrimSpace(body.Proxy)
+	if proxy != "" {
+		pu, perr := url.Parse(proxy)
+		pscheme := ""
+		if perr == nil {
+			pscheme = strings.ToLower(pu.Scheme)
+		}
+		if perr != nil || pu.Host == "" || (pscheme != "http" && pscheme != "https" && pscheme != "socks5" && pscheme != "socks5h") {
+			return parsedCreateTask{}, errString("proxy must be an http, https, socks5, or socks5h URL")
+		}
+		proxy = pu.String()
+	}
+	browser := strings.ToLower(strings.TrimSpace(body.CookiesFromBrowser))
+	if browser != "" {
+		if _, ok := cookieBrowsers[browser]; !ok {
+			return parsedCreateTask{}, errString("cookiesFromBrowser is not a supported browser")
+		}
+	}
+	return parsedCreateTask{
+		URL:                parsed.String(),
+		MaxConnections:     body.MaxConnections,
+		MaxBytesPerSecond:  body.MaxBytesPerSecond,
+		PreferHeight:       body.PreferHeight,
+		Proxy:              proxy,
+		CookiesFromBrowser: browser,
+	}, nil
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 func (s *server) pauseTask(w http.ResponseWriter, r *http.Request) {
 	token, ok := authToken(r)

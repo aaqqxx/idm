@@ -3,6 +3,8 @@ package download
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -20,9 +22,10 @@ import (
 // The engine drives one Client per parallel connection, mirroring how IDM
 // opens an independent control+data pair per worker.
 type FTPClient struct {
-	ctrl net.Conn
-	r    *bufio.Reader
-	host string // control host, for building passive data URLs
+	ctrl      net.Conn
+	r         *bufio.Reader
+	host      string // control host, for building passive data URLs
+	tlsConfig *tls.Config
 }
 
 // ParseFTPURL validates an ftp:// URL and extracts its parts.
@@ -65,42 +68,101 @@ func ParseFTPURL(raw string) (host, user, pass, path string, port int, err error
 	return host, user, pass, path, port, nil
 }
 
-// DialFTP opens a control connection, logs in, and selects binary mode.
+// ftpRootCAs overrides certificate verification for tests. Nil uses the
+// system roots.
+var ftpRootCAs *x509.CertPool
+
+// DialFTP opens a cleartext control connection, logs in, and selects binary mode.
 func DialFTP(ctx context.Context, addr, user, pass string, timeout time.Duration) (*FTPClient, error) {
+	return dialFTP(ctx, addr, user, pass, "", timeout, false)
+}
+
+// DialFTPS opens a control connection and upgrades it with AUTH TLS before
+// login (explicit FTPS, RFC 4217). Data connections are protected with PROT P.
+// serverName is the name checked on the certificate.
+func DialFTPS(ctx context.Context, addr, user, pass, serverName string, timeout time.Duration) (*FTPClient, error) {
+	return dialFTP(ctx, addr, user, pass, serverName, timeout, true)
+}
+
+func dialFTP(ctx context.Context, addr, user, pass, serverName string, timeout time.Duration, explicitTLS bool) (*FTPClient, error) {
 	d := net.Dialer{Timeout: timeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("ftp: dial %s: %w", addr, err)
 	}
 	c := &FTPClient{ctrl: conn, r: bufio.NewReader(conn), host: addr}
+	fail := func(err error) (*FTPClient, error) {
+		conn.Close()
+		return nil, err
+	}
 
 	// Greeting.
 	if _, _, err := c.readReply(); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("ftp: read greeting: %w", err)
+		return fail(fmt.Errorf("ftp: read greeting: %w", err))
+	}
+	if explicitTLS {
+		if err := c.upgradeTLS(ctx, serverName); err != nil {
+			c.ctrl.Close()
+			return nil, err
+		}
 	}
 	// Binary mode is essential: ASCII mode would corrupt binary payloads and
 	// silently shift byte offsets, breaking segmented writes.
 	if err := c.command("TYPE I"); err != nil {
-		conn.Close()
+		c.ctrl.Close()
 		return nil, err
 	}
 	// USER may reply 230 (already logged in) or 331 (password required).
 	code, msg, err := c.execf("USER %s", user)
 	if err != nil {
-		conn.Close()
+		c.ctrl.Close()
 		return nil, fmt.Errorf("ftp: USER: %w", err)
 	}
 	if code == 331 || code == 332 {
 		if perr := c.commandf("PASS %s", pass); perr != nil {
-			conn.Close()
+			c.ctrl.Close()
 			return nil, fmt.Errorf("ftp: PASS: %w (after %d %s)", perr, code, msg)
 		}
 	} else if code != 230 && code != 202 {
-		conn.Close()
+		c.ctrl.Close()
 		return nil, fmt.Errorf("ftp: USER rejected: %d %s", code, msg)
 	}
 	return c, nil
+}
+
+// upgradeTLS negotiates AUTH TLS on the cleartext control connection, then
+// asks for a protected data channel.
+func (c *FTPClient) upgradeTLS(ctx context.Context, serverName string) error {
+	code, msg, err := c.exec("AUTH TLS")
+	if err != nil {
+		return err
+	}
+	if code != 234 {
+		return fmt.Errorf("ftp: AUTH TLS returned %d %s", code, msg)
+	}
+	cfg := &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12, RootCAs: ftpRootCAs}
+	tlsConn := tls.Client(c.ctrl, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("ftp: tls handshake: %w", err)
+	}
+	c.ctrl = tlsConn
+	c.r = bufio.NewReader(tlsConn)
+	c.tlsConfig = cfg
+	if err := c.requireCode("PBSZ 0", 200); err != nil {
+		return err
+	}
+	return c.requireCode("PROT P", 200)
+}
+
+func (c *FTPClient) requireCode(line string, want int) error {
+	code, msg, err := c.exec(line)
+	if err != nil {
+		return err
+	}
+	if code != want {
+		return fmt.Errorf("ftp: %s returned %d %s", line, code, msg)
+	}
+	return nil
 }
 
 // Close tears down the control connection.
@@ -219,6 +281,14 @@ func (c *FTPClient) OpenDataConn() (net.Conn, error) {
 	dc, derr := d.Dial("tcp", hostPort)
 	if derr != nil {
 		return nil, fmt.Errorf("ftp: dial data %s: %w", hostPort, derr)
+	}
+	if c.tlsConfig != nil {
+		tlsConn := tls.Client(dc, c.tlsConfig)
+		if herr := tlsConn.Handshake(); herr != nil {
+			dc.Close()
+			return nil, fmt.Errorf("ftp: data tls handshake: %w", herr)
+		}
+		return tlsConn, nil
 	}
 	return dc, nil
 }

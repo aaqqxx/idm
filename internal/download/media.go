@@ -26,6 +26,10 @@ type MediaOptions struct {
 	// Zero means "the best available".
 	PreferHeight int
 
+	// Proxy is an HTTP, HTTPS, or SOCKS URL for manifest and segment
+	// requests. Empty uses the process environment.
+	Proxy string
+
 	// Connections is how many segments to fetch concurrently.
 	Connections int
 
@@ -83,14 +87,14 @@ const (
 
 // segmentJob is one unit of work for the segment pool.
 type segmentJob struct {
-	index  int
-	url    string
-	key    []byte
-	iv     []byte
-	seq    int
-	enc    bool
-	br     *ByteRange
-	init   bool
+	index int
+	url   string
+	key   []byte
+	iv    []byte
+	seq   int
+	enc   bool
+	br    *ByteRange
+	init  bool
 	// size is filled once the segment has been staged.
 	size int64
 }
@@ -145,7 +149,7 @@ func newMediaHTTPClient(opts MediaOptions) *http.Client {
 	if maxConns < 1 {
 		maxConns = 1
 	}
-	return &http.Client{Transport: newBoundedTransport(maxConns)}
+	return &http.Client{Transport: newBoundedTransport(maxConns, opts.Proxy)}
 }
 
 func runHLS(ctx context.Context, client *http.Client, opts MediaOptions, body []byte, manifestURL string) (MediaResult, error) {
@@ -317,7 +321,7 @@ type doneBits struct {
 
 func newDoneBits(n int) *doneBits { return &doneBits{bits: make([]atomic.Bool, n)} }
 
-func (d *doneBits) set(i int)  { d.bits[i].Store(true) }
+func (d *doneBits) set(i int)      { d.bits[i].Store(true) }
 func (d *doneBits) get(i int) bool { return d.bits[i].Load() }
 
 func (d *doneBits) count() int64 {
