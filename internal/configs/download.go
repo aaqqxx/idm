@@ -110,8 +110,8 @@ type Engine struct {
 	// "yt-dlp" on PATH, then fall back to "python -m yt_dlp".
 	YtDlpBinary string `yaml:"yt_dlp_binary"`
 
-	// Proxy is an HTTP/SOCKS proxy for yt-dlp (and optionally other engines
-	// later), e.g. "http://127.0.0.1:7890". Empty means a direct connection.
+	// Proxy is an HTTP/SOCKS proxy for HTTP, FTP, and video-page transfers,
+	// e.g. "http://127.0.0.1:7890". Empty means a direct connection.
 	Proxy string `yaml:"proxy"`
 }
 
