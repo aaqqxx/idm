@@ -55,7 +55,8 @@ download:
     state_directory: "" # default: ./downloads/.checkpoints
     user_agent: "idm-segmented/1.0"
     dial_timeout: "15s"
-    max_bytes_per_second: 0 # aggregate rate cap; 0 = unlimited
+    max_bytes_per_second: 0 # per-task rate cap; 0 = unlimited
+    max_active_downloads: 3 # tasks transferring at once; the rest stay queued
     no_overwrite: true # pick a unique name instead of replacing files
     disable_preallocate: false # preallocate the full size before transfer
     # Request customisation for gated downloads (CDN Referer, cookies, auth):

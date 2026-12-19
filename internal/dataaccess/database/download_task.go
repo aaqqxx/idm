@@ -88,7 +88,7 @@ func (d *downloadTaskDataAccessor) GetPendingDownloadTaskIDList(ctx context.Cont
 	logger := utils.LoggerWithContext(ctx, d.logger)
 
 	var downloadTaskIDs []uint64
-	result := d.database.Model(&DownloadTask{}).Where("download_status = ?", uint16(idm.DownloadStatus_Pending)).Pluck("download_task_id", &downloadTaskIDs)
+	result := d.database.Model(&DownloadTask{}).Where("download_status = ?", uint16(idm.DownloadStatus_Pending)).Order("download_task_id asc").Pluck("download_task_id", &downloadTaskIDs)
 	if result.Error != nil {
 		logger.With(zap.Error(result.Error)).Error("error getting pending download task id list")
 		return nil, result.Error
