@@ -34,6 +34,11 @@
   line-height: 1.6;
 }
 
+.homePage.dragging {
+  outline: 2px dashed #3b82f6;
+  outline-offset: -10px;
+}
+
 .toolbar {
   display: flex;
   justify-content: space-between;
@@ -161,6 +166,7 @@
     display: block;
     height: 100%;
     background: linear-gradient(90deg, #3b82f6, #22d3ee);
+    transition: width 0.35s linear;
   }
 }
 
@@ -186,6 +192,28 @@
     padding: 8px 12px;
     cursor: pointer;
     white-space: nowrap;
+  }
+
+  .ghost {
+    background: transparent;
+    color: #c5d2e4;
+    border: 1px solid #2a384e;
+  }
+}
+
+.toolbarActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+
+  button {
+    background: #1d4ed8;
+    color: white;
+    border: 0;
+    border-radius: 12px;
+    padding: 10px 14px;
+    cursor: pointer;
   }
 
   .ghost {

@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import "./homePage.scss";
 import { AuthContext } from "../../context/AuthContext";
 import idmServiceApi from "../../lib/api";
@@ -106,7 +106,7 @@ function splitUrls(raw) {
     seen.add(url);
     urls.push(url);
   }
-  return urls.slice(0, 20);
+  return urls;
 }
 
 function acceptedURL(raw) {
@@ -145,32 +145,64 @@ function kindOf(raw) {
   return "HTTP";
 }
 
+const OPTIONS_KEY = "idm-download-options";
+
+function readSavedOptions() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(OPTIONS_KEY) || "{}");
+    return saved && typeof saved === "object" ? saved : {};
+  } catch {
+    return {};
+  }
+}
+
 function HomePage() {
   const { currentUser } = useContext(AuthContext);
+  const saved = useMemo(() => readSavedOptions(), []);
   const [downloadTaskList, setDownloadTaskList] = useState([]);
   const [totalDownloadTaskCount, setTotalDownloadTaskCount] = useState(0);
   const [filter, setFilter] = useState("all");
   const [open, setOpen] = useState(false);
   const [urls, setUrls] = useState("");
-  const [rateKbps, setRateKbps] = useState("");
-  const [connections, setConnections] = useState("");
-  const [preferHeight, setPreferHeight] = useState("");
-  const [proxy, setProxy] = useState("");
-  const [cookiesFromBrowser, setCookiesFromBrowser] = useState("");
+  const [rateKbps, setRateKbps] = useState(saved.rateKbps || "");
+  const [connections, setConnections] = useState(saved.connections || "");
+  const [preferHeight, setPreferHeight] = useState(saved.preferHeight || "");
+  const [proxy, setProxy] = useState(saved.proxy || "");
+  const [cookiesFromBrowser, setCookiesFromBrowser] = useState(saved.cookiesFromBrowser || "");
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [queue, setQueue] = useState(null);
+  const [dragging, setDragging] = useState(false);
+  const urlBox = useRef(null);
+  const loadSeq = useRef(0);
+  const dragDepth = useRef(0);
 
   const loadTasks = useCallback(() => {
-    idmServiceApi.idmServiceGetDownloadTaskList(
-      { offset: 0, limit: 50 },
-      (err, data) => {
-        if (err != null || !data) return;
-        setDownloadTaskList(data.downloadTaskList || []);
-        setTotalDownloadTaskCount(Number(data.totalDownloadTaskCount) || 0);
+    const seq = loadSeq.current + 1;
+    loadSeq.current = seq;
+    const pageSize = 100;
+    const readPage = (offset) =>
+      new Promise((resolve, reject) => {
+        idmServiceApi.idmServiceGetDownloadTaskList({ offset, limit: pageSize }, (err, data) => {
+          if (err != null || !data) reject(err || new Error("list failed"));
+          else resolve(data);
+        });
+      });
+    (async () => {
+      const tasks = [];
+      let total = 0;
+      for (let offset = 0; offset < 2000; offset += pageSize) {
+        const data = await readPage(offset);
+        const page = data.downloadTaskList || [];
+        total = Number(data.totalDownloadTaskCount) || 0;
+        tasks.push(...page);
+        if (page.length < pageSize || tasks.length >= total) break;
       }
-    );
+      if (seq !== loadSeq.current) return;
+      setDownloadTaskList(tasks);
+      setTotalDownloadTaskCount(total);
+    })().catch(() => {});
     fetch("/api/v1/queue", { credentials: "include" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -179,18 +211,58 @@ function HomePage() {
       .catch(() => {});
   }, []);
 
+  const busy = downloadTaskList.some((task) => {
+    const status = statusOf(task);
+    return status === "Downloading" || status === "Pending";
+  });
+
   useEffect(() => {
     if (!currentUser) return undefined;
     loadTasks();
-    const timer = window.setInterval(loadTasks, 1500);
+    const timer = window.setInterval(loadTasks, busy ? 500 : 2000);
     return () => window.clearInterval(timer);
-  }, [currentUser, loadTasks]);
+  }, [currentUser, loadTasks, busy]);
 
   useEffect(() => {
     const openDialog = () => setOpen(true);
     window.addEventListener("idm-new-download", openDialog);
     return () => window.removeEventListener("idm-new-download", openDialog);
   }, []);
+
+  useEffect(() => {
+    localStorage.setItem(
+      OPTIONS_KEY,
+      JSON.stringify({ rateKbps, connections, preferHeight, proxy, cookiesFromBrowser })
+    );
+  }, [rateKbps, connections, preferHeight, proxy, cookiesFromBrowser]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    setMessage("");
+    setError(false);
+    urlBox.current?.focus();
+    const onKey = (event) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]);
+
+  useEffect(() => {
+    if (!currentUser) return undefined;
+    const onPaste = (event) => {
+      if (open) return;
+      const text = event.clipboardData?.getData("text") || "";
+      if (!/(https?|ftps?):\/\//i.test(text)) return;
+      event.preventDefault();
+      setUrls(text.trim());
+      setMessage("");
+      setError(false);
+      setOpen(true);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [currentUser, open]);
 
   const visible = useMemo(
     () => downloadTaskList.filter((task) => matchesFilter(task, filter)),
@@ -208,8 +280,6 @@ function HomePage() {
       if (status === "Downloading") {
         active += 1;
         speed += Number(parseMeta(task)["speed-bps"]) || 0;
-      } else if (status === "Pending") {
-        active += 1;
       } else if (status === "Paused") {
         paused += 1;
       } else if (status === "Success") {
@@ -257,6 +327,11 @@ function HomePage() {
       setMessage("请每行粘贴一个 http、https、ftp 或 ftps 链接。");
       return;
     }
+    if (batch.length > 20) {
+      setError(true);
+      setMessage("一次最多 20 个链接。");
+      return;
+    }
     if (batch.some((url) => !acceptedURL(url))) {
       setError(true);
       setMessage("只接受 http、https、ftp、ftps 链接。");
@@ -270,20 +345,16 @@ function HomePage() {
     setSubmitting(true);
     setError(false);
     setMessage("");
-    let created = 0;
-    const failures = [];
-    for (const url of batch) {
-      const err = await createOne(url);
-      if (err) failures.push(url);
-      else created += 1;
-    }
+    const results = await Promise.all(batch.map((url) => createOne(url)));
+    const failures = batch.filter((_, index) => results[index]);
+    const created = batch.length - failures.length;
     setSubmitting(false);
     loadTasks();
     if (failures.length === 0) {
       setUrls("");
       setError(false);
-      setMessage(`已加入 ${created} 个下载。`);
-      window.setTimeout(() => setOpen(false), 600);
+      setMessage("");
+      setOpen(false);
       return;
     }
     setError(true);
@@ -292,6 +363,56 @@ function HomePage() {
 
   function pauseTask(task) {
     fetch(`/api/v1/tasks/${task.id}/pause`, { method: "POST", credentials: "include" }).then(() => loadTasks());
+  }
+
+  function pauseAll() {
+    const targets = downloadTaskList.filter((task) => {
+      const status = statusOf(task);
+      return status === "Downloading" || status === "Pending";
+    });
+    Promise.all(
+      targets.map((task) =>
+        fetch(`/api/v1/tasks/${task.id}/pause`, { method: "POST", credentials: "include" })
+      )
+    ).then(() => loadTasks());
+  }
+
+  function resumeAll() {
+    const targets = downloadTaskList.filter((task) => statusOf(task) === "Paused");
+    Promise.all(
+      targets.map(
+        (task) =>
+          new Promise((resolve) => {
+            idmServiceApi.idmServiceUpdateDownloadTask(task.id, { downloadStatus: "Pending" }, () => resolve());
+          })
+      )
+    ).then(() => loadTasks());
+  }
+
+  function clearFinished() {
+    const targets = downloadTaskList.filter((task) => statusOf(task) === "Success");
+    if (targets.length === 0) return;
+    if (!window.confirm(`清除 ${targets.length} 个已完成任务？列表里的文件记录会一起去掉。`)) return;
+    Promise.all(
+      targets.map(
+        (task) =>
+          new Promise((resolve) => {
+            idmServiceApi.idmServiceDeleteDownloadTask(task.id, () => resolve());
+          })
+      )
+    ).then(() => loadTasks());
+  }
+
+  function takeDroppedText(event) {
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    const text = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain") || "";
+    if (!text.trim()) return;
+    setUrls(text.trim());
+    setMessage("");
+    setError(false);
+    setOpen(true);
   }
 
   function retryTask(task) {
@@ -333,7 +454,22 @@ function HomePage() {
   }
 
   return (
-    <div className="homePage">
+    <div
+      className={dragging ? "homePage dragging" : "homePage"}
+      onDragEnter={(event) => {
+        event.preventDefault();
+        dragDepth.current += 1;
+        setDragging(true);
+      }}
+      onDragOver={(event) => {
+        event.preventDefault();
+      }}
+      onDragLeave={() => {
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragging(false);
+      }}
+      onDrop={takeDroppedText}
+    >
       <header className="toolbar">
         <div>
           <h1>下载队列</h1>
@@ -345,14 +481,25 @@ function HomePage() {
             {formatSpeed(stats.speed)}
           </p>
         </div>
-        <button type="button" className="primary" onClick={() => setOpen(true)}>
-          新建下载
-        </button>
+        <div className="toolbarActions">
+          {downloadTaskList.some((task) => statusOf(task) === "Downloading" || statusOf(task) === "Pending") && (
+            <button type="button" onClick={pauseAll}>全部暂停</button>
+          )}
+          {downloadTaskList.some((task) => statusOf(task) === "Paused") && (
+            <button type="button" onClick={resumeAll}>全部继续</button>
+          )}
+          {downloadTaskList.some((task) => statusOf(task) === "Success") && (
+            <button type="button" className="ghost" onClick={clearFinished}>清除已完成</button>
+          )}
+          <button type="button" className="primary" onClick={() => setOpen(true)}>
+            新建下载
+          </button>
+        </div>
       </header>
 
       <section className="stats" aria-label="队列概览">
         <div>
-          <span>进行中</span>
+          <span>下载中</span>
           <strong>{stats.active}</strong>
         </div>
         <div>
@@ -385,7 +532,7 @@ function HomePage() {
       </div>
 
       {visible.length === 0 ? (
-        <p className="empty">这个分类里还没有任务。</p>
+        <p className="empty">这个分类里还没有任务。可以把链接拖进来，或直接粘贴。</p>
       ) : (
         <ul className="tasks">
           {visible.map((task) => {
@@ -499,6 +646,7 @@ function HomePage() {
               placeholder="代理，例如 http://127.0.0.1:7890，留空直连"
             />
             <textarea
+              ref={urlBox}
               value={urls}
               onChange={(event) => {
                 setUrls(event.target.value);
