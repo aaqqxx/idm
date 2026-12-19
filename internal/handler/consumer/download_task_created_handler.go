@@ -2,6 +2,7 @@ package consumer
 
 import (
 	"context"
+	"errors"
 
 	"github.com/maxuanquang/idm/internal/dataaccess/database"
 	"github.com/maxuanquang/idm/internal/logic"
@@ -39,7 +40,10 @@ func (d *downloadTaskCreatedHandler) Handle(ctx context.Context, event database.
 			DownloadTaskID: event.DownloadTaskID,
 		},
 	)
-
+	if errors.Is(err, logic.ErrQueueFull) {
+		logger.Info("download stays queued until a slot is free")
+		return nil
+	}
 	if err != nil {
 		logger.With(zap.Error(err)).Error("failed to download event")
 		return err
