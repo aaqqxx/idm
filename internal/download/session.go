@@ -2,6 +2,7 @@ package download
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -139,7 +140,11 @@ func newHTTPClient(cfg SessionConfig, parallelism int) *http.Client {
 			Timeout:   dial,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     true,
+		// HTTP/2 would fold every range onto one connection. Many servers cap
+		// that single connection, so a segmented download stays on HTTP/1.1
+		// and opens one connection per worker.
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 		MaxIdleConns:          maxConns * 2,
 		MaxIdleConnsPerHost:   maxConns,
 		MaxConnsPerHost:       maxConns,
