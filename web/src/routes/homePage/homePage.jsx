@@ -160,6 +160,7 @@ function HomePage() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [queue, setQueue] = useState(null);
 
   const loadTasks = useCallback(() => {
     idmServiceApi.idmServiceGetDownloadTaskList(
@@ -170,6 +171,12 @@ function HomePage() {
         setTotalDownloadTaskCount(Number(data.totalDownloadTaskCount) || 0);
       }
     );
+    fetch("/api/v1/queue", { credentials: "include" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && Number.isFinite(Number(data.maxActive))) setQueue(data);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -330,7 +337,13 @@ function HomePage() {
       <header className="toolbar">
         <div>
           <h1>下载队列</h1>
-          <p>{totalDownloadTaskCount} 个任务 · 当前速度 {formatSpeed(stats.speed)}</p>
+          <p>
+            {totalDownloadTaskCount} 个任务
+            {queue ? ` · 同时 ${queue.active}/${queue.maxActive}` : ""}
+            {queue && queue.waiting > 0 ? ` · 排队 ${queue.waiting}` : ""}
+            {" · 当前速度 "}
+            {formatSpeed(stats.speed)}
+          </p>
         </div>
         <button type="button" className="primary" onClick={() => setOpen(true)}>
           新建下载
@@ -438,7 +451,7 @@ function HomePage() {
             onSubmit={handleSubmit}
           >
             <h2>新建下载</h2>
-            <p>每行一个链接，一次最多 20 个。http、https、ftp、ftps 都可以，m3u8、mpd 和视频页会走对应引擎。下面的选项对这一批都生效。</p>
+            <p>每行一个链接，一次最多 20 个。http、https、ftp、ftps 都可以，m3u8、mpd 和视频页会走对应引擎。同时下载满了的任务会先排队，空出位置后自动开始。下面的选项对这一批都生效。</p>
             <div className="options">
               <input
                 type="number"
