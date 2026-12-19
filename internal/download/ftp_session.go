@@ -72,6 +72,10 @@ type FTPOptions struct {
 	// NoOverwrite picks a unique destination instead of replacing a file.
 	NoOverwrite bool
 
+	// Proxy is an HTTP, HTTPS, or SOCKS URL for the control and data
+	// connections. Empty dials the server directly.
+	Proxy string
+
 	// DisablePreallocate skips reserving the full size before the transfer.
 	DisablePreallocate bool
 }
@@ -138,7 +142,7 @@ func RunFTP(ctx context.Context, opts FTPOptions) (FTPResult, error) {
 
 	// Probe the size on a throwaway connection: FTP has no HEAD, so SIZE is
 	// the equivalent probe.
-	size, err := ftpProbeSize(ctx, addr, user, pass, path, host, opts.DialTimeout, explicitTLS)
+	size, err := ftpProbeSize(ctx, addr, user, pass, path, host, opts.DialTimeout, explicitTLS, opts.Proxy)
 	if err != nil {
 		return FTPResult{}, fmt.Errorf("ftp: probe size: %w", err)
 	}
@@ -269,8 +273,8 @@ func RunFTP(ctx context.Context, opts FTPOptions) (FTPResult, error) {
 	}, nil
 }
 
-func ftpProbeSize(ctx context.Context, addr, user, pass, path, serverName string, timeout time.Duration, explicitTLS bool) (int64, error) {
-	c, err := dialControl(ctx, addr, user, pass, serverName, timeout, explicitTLS)
+func ftpProbeSize(ctx context.Context, addr, user, pass, path, serverName string, timeout time.Duration, explicitTLS bool, proxyRaw string) (int64, error) {
+	c, err := dialControl(ctx, addr, user, pass, serverName, timeout, explicitTLS, proxyRaw)
 	if err != nil {
 		return 0, err
 	}
@@ -278,11 +282,8 @@ func ftpProbeSize(ctx context.Context, addr, user, pass, path, serverName string
 	return c.Size(path)
 }
 
-func dialControl(ctx context.Context, addr, user, pass, serverName string, timeout time.Duration, explicitTLS bool) (*FTPClient, error) {
-	if explicitTLS {
-		return DialFTPS(ctx, addr, user, pass, serverName, timeout)
-	}
-	return DialFTP(ctx, addr, user, pass, timeout)
+func dialControl(ctx context.Context, addr, user, pass, serverName string, timeout time.Duration, explicitTLS bool, proxyRaw string) (*FTPClient, error) {
+	return dialFTP(ctx, addr, user, pass, serverName, timeout, explicitTLS, proxyRaw)
 }
 
 // ftpFetcher is the FTP transport plugged into the shared segment scheduler.
@@ -322,7 +323,7 @@ func (f *ftpFetcher) fetch(ctx context.Context, slot int, seg *Segment) error {
 	}
 	defer f.live.Add(-1)
 
-	c, err := dialControl(ctx, f.addr, f.user, f.pass, f.serverName, f.opts.DialTimeout, f.explicitTLS)
+	c, err := dialControl(ctx, f.addr, f.user, f.pass, f.serverName, f.opts.DialTimeout, f.explicitTLS, f.opts.Proxy)
 	if err != nil {
 		return err
 	}
