@@ -238,10 +238,6 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 	}
 	probeMS := time.Since(probeStart).Milliseconds()
 
-	if probe.Size <= 0 {
-		return SessionResult{}, errors.New("download: server did not report a content length")
-	}
-
 	savePath := cfg.SavePath
 	if savePath == "" {
 		savePath = filepath.Join(".", probe.FileName)
@@ -309,6 +305,19 @@ func RunSession(ctx context.Context, cfg SessionConfig) (SessionResult, error) {
 	}
 	if closer, ok := sink.(interface{ Close() error }); ok {
 		defer closer.Close()
+	}
+
+	// Some servers stream a body and never report a length. Segmenting needs
+	// the size, so those transfers stay on one connection and finish at EOF.
+	if probe.Size <= 0 {
+		result := SessionResult{Path: savePath, Probe: probe}
+		res, runErr := runUnknownLength(ctx, client, cfg, probe, sink, idle, retries, bufSize)
+		if runErr != nil {
+			return result, runErr
+		}
+		result.Result = res
+		result.Segments = res.Segments
+		return result, nil
 	}
 
 	// A non-range-capable server forces a single ordered connection.
