@@ -170,6 +170,16 @@
   }
 }
 
+.bar.unknown span {
+  width: 35%;
+  animation: unknown-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes unknown-slide {
+  0% { transform: translateX(-40%); }
+  100% { transform: translateX(220%); }
+}
+
 .meta {
   display: flex;
   flex-wrap: wrap;
