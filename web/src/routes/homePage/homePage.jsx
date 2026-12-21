@@ -134,6 +134,17 @@ function acceptedProxy(raw) {
   }
 }
 
+function acceptedReferer(raw) {
+  const value = raw.trim();
+  if (!value) return true;
+  try {
+    const parsed = new URL(value);
+    return Boolean(parsed.hostname) && (parsed.protocol === "http:" || parsed.protocol === "https:");
+  } catch {
+    return false;
+  }
+}
+
 function kindOf(raw) {
   try {
     const parsed = new URL(raw);
@@ -174,6 +185,10 @@ function HomePage() {
   const [preferHeight, setPreferHeight] = useState(saved.preferHeight || "");
   const [proxy, setProxy] = useState(saved.proxy || "");
   const [cookiesFromBrowser, setCookiesFromBrowser] = useState(saved.cookiesFromBrowser || "");
+  const [referer, setReferer] = useState(saved.referer || "");
+  const [cookie, setCookie] = useState("");
+  const [username, setUsername] = useState(saved.username || "");
+  const [password, setPassword] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -237,9 +252,9 @@ function HomePage() {
   useEffect(() => {
     localStorage.setItem(
       OPTIONS_KEY,
-      JSON.stringify({ rateKbps, connections, preferHeight, proxy, cookiesFromBrowser })
+      JSON.stringify({ rateKbps, connections, preferHeight, proxy, cookiesFromBrowser, referer, username })
     );
-  }, [rateKbps, connections, preferHeight, proxy, cookiesFromBrowser]);
+  }, [rateKbps, connections, preferHeight, proxy, cookiesFromBrowser, referer, username]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -316,6 +331,18 @@ function HomePage() {
     if (cookiesFromBrowser) {
       body.cookiesFromBrowser = cookiesFromBrowser;
     }
+    if (referer.trim()) {
+      body.referer = referer.trim();
+    }
+    if (cookie.trim()) {
+      body.cookie = cookie.trim();
+    }
+    if (username.trim()) {
+      body.username = username.trim();
+    }
+    if (password) {
+      body.password = password;
+    }
     return fetch("/api/v1/tasks", {
       method: "POST",
       credentials: "include",
@@ -345,6 +372,16 @@ function HomePage() {
     if (!acceptedProxy(proxy)) {
       setError(true);
       setMessage("代理要写成 http、https、socks5 或 socks5h 地址。");
+      return;
+    }
+    if (!acceptedReferer(referer)) {
+      setError(true);
+      setMessage("来源页要写成 http 或 https 地址。");
+      return;
+    }
+    if (password && !username.trim()) {
+      setError(true);
+      setMessage("填写密码时需要同时填写用户名。");
       return;
     }
     setSubmitting(true);
@@ -571,6 +608,10 @@ function HomePage() {
                     {Number(meta["prefer-height"]) > 0 && <span>画质 {meta["prefer-height"]}p</span>}
                     {meta.proxy ? <span>代理</span> : null}
                     {meta["cookies-from-browser"] ? <span>Cookie {meta["cookies-from-browser"]}</span> : null}
+                    {meta.referer ? <span>来源页</span> : null}
+                    {meta["has-cookie"] ? <span>已带 Cookie</span> : null}
+                    {meta.username ? <span>{meta.username}</span> : null}
+                    {meta["has-password"] ? <span>已带密码</span> : null}
                     {meta.active ? <span>{meta.active} 连接</span> : null}
                     {meta.segments ? <span>{meta.segments} 分段</span> : null}
                     {meta.error ? <span className="errorText">{String(meta.error)}</span> : null}
@@ -652,6 +693,50 @@ function HomePage() {
               }}
               placeholder="代理，例如 http://127.0.0.1:7890，留空直连"
             />
+            <input
+              className="proxy"
+              value={referer}
+              onChange={(event) => {
+                setReferer(event.target.value);
+                setMessage("");
+                setError(false);
+              }}
+              placeholder="来源页 Referer，有的站点要求从指定页面打开"
+            />
+            <input
+              className="proxy"
+              value={cookie}
+              onChange={(event) => {
+                setCookie(event.target.value);
+                setMessage("");
+                setError(false);
+              }}
+              placeholder="Cookie，例如 session=abc；只用于这一批，不会记住"
+              autoComplete="off"
+            />
+            <div className="options">
+              <input
+                value={username}
+                onChange={(event) => {
+                  setUsername(event.target.value);
+                  setMessage("");
+                  setError(false);
+                }}
+                placeholder="用户名，HTTP 基本认证或 FTP"
+                autoComplete="off"
+              />
+              <input
+                type="password"
+                value={password}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setMessage("");
+                  setError(false);
+                }}
+                placeholder="密码，只用于这一批，不会记住"
+                autoComplete="new-password"
+              />
+            </div>
             <textarea
               ref={urlBox}
               value={urls}

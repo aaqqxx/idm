@@ -26,6 +26,10 @@ type taskOptions struct {
 	PreferHeight       int    `json:"prefer-height,omitempty"`
 	Proxy              string `json:"proxy,omitempty"`
 	CookiesFromBrowser string `json:"cookies-from-browser,omitempty"`
+	Referer            string `json:"referer,omitempty"`
+	Cookie             string `json:"cookie,omitempty"`
+	Username           string `json:"username,omitempty"`
+	Password           string `json:"password,omitempty"`
 }
 
 func taskOptionsFromMetadata(raw string) taskOptions {
@@ -54,6 +58,18 @@ func (o taskOptions) jsonObject() map[string]any {
 	if o.CookiesFromBrowser != "" {
 		out["cookies-from-browser"] = o.CookiesFromBrowser
 	}
+	if o.Referer != "" {
+		out["referer"] = o.Referer
+	}
+	if o.Cookie != "" {
+		out["cookie"] = o.Cookie
+	}
+	if o.Username != "" {
+		out["username"] = o.Username
+	}
+	if o.Password != "" {
+		out["password"] = o.Password
+	}
 	return out
 }
 
@@ -78,7 +94,43 @@ func (o taskOptions) apply(eng configs.Engine) configs.Engine {
 	if browser := strings.TrimSpace(o.CookiesFromBrowser); browser != "" {
 		eng.CookiesFromBrowser = strings.ToLower(browser)
 	}
+	if referer := strings.TrimSpace(o.Referer); referer != "" {
+		eng.Referer = referer
+	}
+	if cookie := strings.TrimSpace(o.Cookie); cookie != "" {
+		eng.Cookies = []string{cookie}
+	}
+	if user := strings.TrimSpace(o.Username); user != "" {
+		eng.Username = user
+		eng.Password = o.Password
+	}
 	return eng
+}
+
+// publicMetadata removes secrets before a task is returned to the browser.
+// The download worker still reads the stored metadata, including the cookie
+// and password, so a retry can authenticate again.
+func publicMetadata(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil || obj == nil {
+		return raw
+	}
+	if cookie, _ := obj["cookie"].(string); cookie != "" {
+		obj["has-cookie"] = true
+	}
+	if password, _ := obj["password"].(string); password != "" {
+		obj["has-password"] = true
+	}
+	delete(obj, "cookie")
+	delete(obj, "password")
+	blob, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return string(blob)
 }
 
 // isFTPURL reports ftp:// and ftps:// addresses. The download-type enum stays

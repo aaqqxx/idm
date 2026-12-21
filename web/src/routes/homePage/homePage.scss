@@ -260,6 +260,8 @@
 
 .modal {
   width: min(560px, 100%);
+  max-height: min(92vh, 860px);
+  overflow: auto;
   background: #121a28;
   border: 1px solid #2a384e;
   border-radius: 18px;

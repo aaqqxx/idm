@@ -54,6 +54,48 @@ func TestApplyTaskOptionsKeepsDefaults(t *testing.T) {
 	}
 }
 
+func TestApplyTaskOptionsSendsRequestAuth(t *testing.T) {
+	eng := taskOptions{
+		Referer:  "https://example.com/page",
+		Cookie:   "session=abc",
+		Username: "alice",
+		Password: "secret",
+	}.apply(configs.DefaultEngine().Normalize())
+	if eng.Referer != "https://example.com/page" || len(eng.Cookies) != 1 || eng.Cookies[0] != "session=abc" {
+		t.Fatalf("request auth = %+v", eng)
+	}
+	if eng.Username != "alice" || eng.Password != "secret" {
+		t.Fatalf("credentials = %s", eng.Username)
+	}
+}
+
+func TestPublicMetadataHidesSecrets(t *testing.T) {
+	raw := taskOptions{
+		Referer:  "https://example.com/page",
+		Cookie:   "session=abc",
+		Username: "alice",
+		Password: "secret",
+	}.metadataJSON()
+	shown := publicMetadata(raw)
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(shown), &obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := obj["cookie"]; ok {
+		t.Fatalf("cookie leaked: %s", shown)
+	}
+	if _, ok := obj["password"]; ok {
+		t.Fatalf("password leaked: %s", shown)
+	}
+	if obj["has-cookie"] != true || obj["has-password"] != true || obj["username"] != "alice" || obj["referer"] != "https://example.com/page" {
+		t.Fatalf("public metadata = %s", shown)
+	}
+	kept := taskOptionsFromMetadata(raw)
+	if kept.Cookie != "session=abc" || kept.Password != "secret" {
+		t.Fatalf("stored metadata lost secrets: %+v", kept)
+	}
+}
+
 func TestSnapshotMetadataStampsOptions(t *testing.T) {
 	raw, err := snapshotMetadata(progressSnapshot(download.Progress{Completed: 10, Total: 100, BytesPerS: 5}), taskOptions{MaxConnections: 8})
 	if err != nil {
@@ -62,5 +104,16 @@ func TestSnapshotMetadataStampsOptions(t *testing.T) {
 	opt := taskOptionsFromMetadata(raw)
 	if opt.MaxConnections != 8 {
 		t.Fatalf("options = %+v raw=%s", opt, raw)
+	}
+}
+
+func TestSnapshotMetadataKeepsRequestAuth(t *testing.T) {
+	want := taskOptions{Referer: "https://example.com/page", Cookie: "session=abc", Username: "alice", Password: "secret"}
+	raw, err := snapshotMetadata(progressSnapshot(download.Progress{Completed: 10, Total: 100, BytesPerS: 5}), want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := taskOptionsFromMetadata(raw); got != want {
+		t.Fatalf("options = %+v raw=%s", got, raw)
 	}
 }

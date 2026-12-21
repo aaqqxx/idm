@@ -49,6 +49,11 @@ type YtDlpOptions struct {
 	// login cookies (needed to pass YouTube's bot wall). Empty disables it.
 	CookiesFromBrowser string
 
+	// Referer and Cookie are sent as request headers for sites that gate the
+	// page on them. Empty means yt-dlp uses its own defaults.
+	Referer string
+	Cookie  string
+
 	// Binary overrides the yt-dlp executable. Empty means LookPath("yt-dlp")
 	// with a python -m yt_dlp fallback.
 	Binary string
@@ -181,6 +186,12 @@ func RunYtDlp(ctx context.Context, opts YtDlpOptions) (YtDlpResult, error) {
 	}
 	if browser := strings.TrimSpace(strings.ToLower(opts.CookiesFromBrowser)); browser != "" {
 		args = append(args, "--cookies-from-browser", browser)
+	}
+	if referer := strings.TrimSpace(opts.Referer); referer != "" {
+		args = append(args, "--add-header", "Referer:"+referer)
+	}
+	if cookie := strings.TrimSpace(opts.Cookie); cookie != "" {
+		args = append(args, "--add-header", "Cookie:"+cookie)
 	}
 	if hasFFmpeg {
 		args = append(args, "--merge-output-format", "mp4")

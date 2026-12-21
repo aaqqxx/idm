@@ -9,6 +9,10 @@ func TestParseCreateTaskAcceptsProtocolsAndOptions(t *testing.T) {
 		Proxy:              "socks5://127.0.0.1:1080",
 		CookiesFromBrowser: "Chrome",
 		MaxConnections:     4,
+		Referer:            "https://example.com/page",
+		Cookie:             "session=abc",
+		Username:           "alice",
+		Password:           "secret",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -22,6 +26,9 @@ func TestParseCreateTaskAcceptsProtocolsAndOptions(t *testing.T) {
 	if got.Proxy != "socks5://127.0.0.1:1080" {
 		t.Fatalf("proxy = %s", got.Proxy)
 	}
+	if got.Referer != "https://example.com/page" || got.Cookie != "session=abc" || got.Username != "alice" || got.Password != "secret" {
+		t.Fatalf("auth = %+v", got)
+	}
 }
 
 func TestParseCreateTaskRejects(t *testing.T) {
@@ -31,6 +38,10 @@ func TestParseCreateTaskRejects(t *testing.T) {
 		{URL: "https://example.com/a", Proxy: "file:///tmp/x"},
 		{URL: "https://example.com/a", CookiesFromBrowser: "lynx"},
 		{URL: "https://example.com/a", MaxConnections: 33},
+		{URL: "https://example.com/a", Referer: "ftp://example.com/page"},
+		{URL: "https://example.com/a", Cookie: "session=abc\r\nX-Injected: 1"},
+		{URL: "https://example.com/a", Password: "secret"},
+		{URL: "https://example.com/a", Username: "alice\n", Password: "secret"},
 	}
 	for _, body := range cases {
 		if _, err := parseCreateTask(body); err == nil {
