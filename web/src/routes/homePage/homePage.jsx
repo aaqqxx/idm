@@ -693,7 +693,7 @@ function HomePage() {
                 setMessage("");
                 setError(false);
               }}
-              placeholder="代理，例如 http://127.0.0.1:7890，留空直连"
+              placeholder="代理，留空直连"
             />
             <input
               className="proxy"
@@ -703,7 +703,7 @@ function HomePage() {
                 setMessage("");
                 setError(false);
               }}
-              placeholder="来源页 Referer，有的站点要求从指定页面打开"
+              placeholder="来源页 Referer，可留空"
             />
             <input
               className="proxy"
@@ -713,7 +713,7 @@ function HomePage() {
                 setMessage("");
                 setError(false);
               }}
-              placeholder="Cookie，例如 session=abc；只用于这一批，不会记住"
+              placeholder="Cookie，只用于这一批"
               autoComplete="off"
             />
             <div className="options">
@@ -724,7 +724,7 @@ function HomePage() {
                   setMessage("");
                   setError(false);
                 }}
-                placeholder="用户名，HTTP 基本认证或 FTP"
+                placeholder="用户名"
                 autoComplete="off"
               />
               <input
@@ -735,7 +735,7 @@ function HomePage() {
                   setMessage("");
                   setError(false);
                 }}
-                placeholder="密码，只用于这一批，不会记住"
+                placeholder="密码，只用于这一批"
                 autoComplete="new-password"
               />
             </div>
