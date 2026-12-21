@@ -394,6 +394,8 @@ function HomePage() {
     loadTasks();
     if (failures.length === 0) {
       setUrls("");
+      setCookie("");
+      setPassword("");
       setError(false);
       setMessage("");
       setOpen(false);
