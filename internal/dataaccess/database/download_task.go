@@ -120,7 +120,7 @@ func (d *downloadTaskDataAccessor) GetDownloadTaskListOfAccount(ctx context.Cont
 	logger := utils.LoggerWithContext(ctx, d.logger).With(zap.Uint64("accountID", accountID)).With(zap.Uint64("offset", offset)).With(zap.Uint64("limit", limit))
 
 	var downloadTasks []DownloadTask
-	result := d.database.Where("of_account_id = ?", accountID).Offset(int(offset)).Limit(int(limit)).Find(&downloadTasks)
+	result := d.database.Where("of_account_id = ?", accountID).Order("download_task_id desc").Offset(int(offset)).Limit(int(limit)).Find(&downloadTasks)
 	if result.Error != nil {
 		logger.With(zap.Error(result.Error)).Error("error getting download task list")
 		return nil, result.Error
