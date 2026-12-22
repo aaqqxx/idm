@@ -22,10 +22,12 @@ import (
 // The engine drives one Client per parallel connection, mirroring how IDM
 // opens an independent control+data pair per worker.
 type FTPClient struct {
-	ctrl      net.Conn
-	r         *bufio.Reader
-	host      string // control host, for building passive data URLs
-	tlsConfig *tls.Config
+	ctrl        net.Conn
+	r           *bufio.Reader
+	host        string // control host, for building passive data URLs
+	tlsConfig   *tls.Config
+	proxy       string
+	dialTimeout time.Duration
 }
 
 // ParseFTPURL validates an ftp:// URL and extracts its parts.
@@ -74,23 +76,28 @@ var ftpRootCAs *x509.CertPool
 
 // DialFTP opens a cleartext control connection, logs in, and selects binary mode.
 func DialFTP(ctx context.Context, addr, user, pass string, timeout time.Duration) (*FTPClient, error) {
-	return dialFTP(ctx, addr, user, pass, "", timeout, false)
+	return dialFTP(ctx, addr, user, pass, "", timeout, false, "")
 }
 
 // DialFTPS opens a control connection and upgrades it with AUTH TLS before
 // login (explicit FTPS, RFC 4217). Data connections are protected with PROT P.
 // serverName is the name checked on the certificate.
 func DialFTPS(ctx context.Context, addr, user, pass, serverName string, timeout time.Duration) (*FTPClient, error) {
-	return dialFTP(ctx, addr, user, pass, serverName, timeout, true)
+	return dialFTP(ctx, addr, user, pass, serverName, timeout, true, "")
 }
 
-func dialFTP(ctx context.Context, addr, user, pass, serverName string, timeout time.Duration, explicitTLS bool) (*FTPClient, error) {
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+func dialFTP(ctx context.Context, addr, user, pass, serverName string, timeout time.Duration, explicitTLS bool, proxyRaw string) (*FTPClient, error) {
+	conn, err := dialThroughProxy(ctx, proxyRaw, addr, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("ftp: dial %s: %w", addr, err)
 	}
-	c := &FTPClient{ctrl: conn, r: bufio.NewReader(conn), host: addr}
+	c := &FTPClient{
+		ctrl:        conn,
+		r:           bufio.NewReader(conn),
+		host:        addr,
+		proxy:       strings.TrimSpace(proxyRaw),
+		dialTimeout: timeout,
+	}
 	fail := func(err error) (*FTPClient, error) {
 		conn.Close()
 		return nil, err
@@ -277,8 +284,11 @@ func (c *FTPClient) OpenDataConn() (net.Conn, error) {
 	if perr != nil {
 		return nil, perr
 	}
-	d := net.Dialer{Timeout: 15 * time.Second}
-	dc, derr := d.Dial("tcp", hostPort)
+	// A server behind NAT often answers PASV with its own loopback address.
+	// Dialing that through a proxy would connect to the proxy machine, so keep
+	// the port and use the control host instead.
+	hostPort = c.passiveAddr(hostPort)
+	dc, derr := dialThroughProxy(context.Background(), c.proxy, hostPort, c.dialTimeout)
 	if derr != nil {
 		return nil, fmt.Errorf("ftp: dial data %s: %w", hostPort, derr)
 	}
@@ -291,6 +301,27 @@ func (c *FTPClient) OpenDataConn() (net.Conn, error) {
 		return tlsConn, nil
 	}
 	return dc, nil
+}
+
+// passiveAddr replaces a loopback PASV host with the control host when the
+// transfer is proxied. A direct transfer keeps the address the server sent.
+func (c *FTPClient) passiveAddr(pasv string) string {
+	if strings.TrimSpace(c.proxy) == "" {
+		return pasv
+	}
+	host, port, err := net.SplitHostPort(pasv)
+	if err != nil {
+		return pasv
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return pasv
+	}
+	ctrlHost, _, err := net.SplitHostPort(c.host)
+	if err != nil || ctrlHost == "" {
+		return pasv
+	}
+	return net.JoinHostPort(ctrlHost, port)
 }
 
 // parsePASV extracts host:port from a 227 reply like

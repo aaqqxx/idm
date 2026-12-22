@@ -72,4 +72,4 @@ download:
     enable_video_page_detection: true # route watch-page URLs to yt-dlp
     cookies_from_browser: "" # e.g. "chrome" / "firefox" to pass YouTube bot wall
     yt_dlp_binary: "" # empty = look up yt-dlp, then python -m yt_dlp
-    proxy: "" # e.g. "http://127.0.0.1:7890" (Clash) or "socks5://127.0.0.1:1080"
+    proxy: "" # http/https/socks5 proxy for HTTP, FTP, and video pages

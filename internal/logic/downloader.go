@@ -104,6 +104,7 @@ func (f *ftpDownloader) Download(ctx context.Context, fileName string) (map[stri
 
 		NoOverwrite:        eng.NoOverwrite,
 		DisablePreallocate: eng.DisablePreallocate,
+		Proxy:              eng.Proxy,
 		Throttle:           download.NewThrottle(eng.MaxBytesPerSecond),
 
 		EnableResume:      eng.EnableResume,
