@@ -221,6 +221,7 @@ func (h *httpDownloader) Download(ctx context.Context, fileName string) (map[str
 		MaxBytesPerSecond:  eng.MaxBytesPerSecond,
 		NoOverwrite:        eng.NoOverwrite,
 		DisablePreallocate: eng.DisablePreallocate,
+		Proxy:              eng.Proxy,
 
 		Request: reqOpts,
 
@@ -296,16 +297,16 @@ func (h *httpDownloader) downloadVideoPage(
 	var lastLog time.Time
 
 	res, err := download.RunYtDlp(ctx, download.YtDlpOptions{
-		URL:                  h.url,
-		SavePath:             fileName,
-		PreferHeight:         eng.PreferHeight,
-		Connections:          eng.MaxConnections,
-		MaxRetries:           eng.MaxRetries,
-		IdleTimeoutSeconds:   int(mustParseDuration(eng.IdleTimeout, 30*time.Second).Seconds()),
-		EnableResume:         eng.EnableResume,
-		Proxy:                eng.Proxy,
-		CookiesFromBrowser:   eng.CookiesFromBrowser,
-		Binary:               eng.YtDlpBinary,
+		URL:                h.url,
+		SavePath:           fileName,
+		PreferHeight:       eng.PreferHeight,
+		Connections:        eng.MaxConnections,
+		MaxRetries:         eng.MaxRetries,
+		IdleTimeoutSeconds: int(mustParseDuration(eng.IdleTimeout, 30*time.Second).Seconds()),
+		EnableResume:       eng.EnableResume,
+		Proxy:              eng.Proxy,
+		CookiesFromBrowser: eng.CookiesFromBrowser,
+		Binary:             eng.YtDlpBinary,
 		SinkFactory: func(ctx context.Context, name string) (download.Sink, error) {
 			return h.files.Sink(ctx, name)
 		},
@@ -363,17 +364,18 @@ func (h *httpDownloader) downloadStream(
 	var lastLog time.Time
 
 	res, err := download.RunMedia(ctx, download.MediaOptions{
-		URL:          h.url,
-		SavePath:     fileName,
-		PreferHeight: eng.PreferHeight,
-		Connections:  eng.MaxConnections,
-		BufferSize:   eng.BufferSize,
-		IdleTimeout:  mustParseDuration(eng.IdleTimeout, 30*time.Second),
-		MaxRetries:   eng.MaxRetries,
-		Request:      reqOpts,
-		Throttle:     download.NewThrottle(eng.MaxBytesPerSecond),
+		URL:           h.url,
+		SavePath:      fileName,
+		PreferHeight:  eng.PreferHeight,
+		Proxy:         eng.Proxy,
+		Connections:   eng.MaxConnections,
+		BufferSize:    eng.BufferSize,
+		IdleTimeout:   mustParseDuration(eng.IdleTimeout, 30*time.Second),
+		MaxRetries:    eng.MaxRetries,
+		Request:       reqOpts,
+		Throttle:      download.NewThrottle(eng.MaxBytesPerSecond),
 		DisableResume: !eng.EnableResume,
-		StateDir:     eng.StateDirectory,
+		StateDir:      eng.StateDirectory,
 		Progress: func(p download.Progress) {
 			if h.onProgress != nil {
 				h.onProgress(p)
