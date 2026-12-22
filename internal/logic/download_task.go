@@ -62,6 +62,10 @@ type CreateDownloadTaskInput struct {
 	PreferHeight       int
 	Proxy              string
 	CookiesFromBrowser string
+	Referer            string
+	Cookie             string
+	Username           string
+	Password           string
 }
 
 type CreateDownloadTaskOutput struct {
@@ -180,7 +184,10 @@ type downloadTaskLogic struct {
 
 // CreateDownloadTask implements DownloadTaskLogic.
 func (d *downloadTaskLogic) CreateDownloadTask(ctx context.Context, in CreateDownloadTaskInput) (CreateDownloadTaskOutput, error) {
-	logger := utils.LoggerWithContext(ctx, d.logger).With(zap.Any("create_download_task_input", in))
+	logged := in
+	logged.Cookie = ""
+	logged.Password = ""
+	logger := utils.LoggerWithContext(ctx, d.logger).With(zap.Any("create_download_task_input", logged))
 
 	accountID, _, err := d.tokenLogic.GetAccountIDAndExpireTime(ctx, in.Token)
 	if err != nil {
@@ -217,6 +224,10 @@ func (d *downloadTaskLogic) CreateDownloadTask(ctx context.Context, in CreateDow
 			PreferHeight:       in.PreferHeight,
 			Proxy:              strings.TrimSpace(in.Proxy),
 			CookiesFromBrowser: strings.ToLower(strings.TrimSpace(in.CookiesFromBrowser)),
+			Referer:            strings.TrimSpace(in.Referer),
+			Cookie:             strings.TrimSpace(in.Cookie),
+			Username:           strings.TrimSpace(in.Username),
+			Password:           in.Password,
 		}
 		createdDownloadTask, err = d.downloadTaskDataAccessor.WithDatabaseTransaction(tx).CreateDownloadTask(ctx, database.DownloadTask{
 			OfAccountID:    accountID,
@@ -252,7 +263,7 @@ func (d *downloadTaskLogic) CreateDownloadTask(ctx context.Context, in CreateDow
 			DownloadType:   idm.DownloadType(createdDownloadTask.DownloadType),
 			Url:            createdDownloadTask.DownloadURL,
 			DownloadStatus: idm.DownloadStatus(createdDownloadTask.DownloadStatus),
-			Metadata:       createdDownloadTask.Metadata,
+			Metadata:       publicMetadata(createdDownloadTask.Metadata),
 		},
 	}, nil
 }
@@ -299,7 +310,7 @@ func (d *downloadTaskLogic) GetDownloadTaskList(ctx context.Context, in GetDownl
 			DownloadType:   idm.DownloadType(task.DownloadType),
 			Url:            task.DownloadURL,
 			DownloadStatus: idm.DownloadStatus(task.DownloadStatus),
-			Metadata:       task.Metadata,
+			Metadata:       publicMetadata(task.Metadata),
 		})
 	}
 	output := GetDownloadTaskListOutput{
@@ -378,7 +389,7 @@ func (d *downloadTaskLogic) UpdateDownloadTask(ctx context.Context, in UpdateDow
 			DownloadType:   idm.DownloadType(updatedTask.DownloadType),
 			Url:            updatedTask.DownloadURL,
 			DownloadStatus: idm.DownloadStatus(updatedTask.DownloadStatus),
-			Metadata:       updatedTask.Metadata,
+			Metadata:       publicMetadata(updatedTask.Metadata),
 		},
 	}, nil
 }

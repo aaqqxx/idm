@@ -3,6 +3,7 @@ package logic
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/maxuanquang/idm/internal/configs"
@@ -91,7 +92,9 @@ func (f *ftpDownloader) Download(ctx context.Context, fileName string) (map[stri
 
 	var lastLog time.Time
 	res, err := download.RunFTP(ctx, download.FTPOptions{
-		URL: f.url,
+		URL:      f.url,
+		User:     eng.Username,
+		Password: eng.Password,
 
 		MaxConnections: eng.MaxConnections,
 		HardCap:        eng.HardCap,
@@ -307,6 +310,8 @@ func (h *httpDownloader) downloadVideoPage(
 		EnableResume:       eng.EnableResume,
 		Proxy:              eng.Proxy,
 		CookiesFromBrowser: eng.CookiesFromBrowser,
+		Referer:            eng.Referer,
+		Cookie:             strings.Join(eng.Cookies, "; "),
 		Binary:             eng.YtDlpBinary,
 		SinkFactory: func(ctx context.Context, name string) (download.Sink, error) {
 			return h.files.Sink(ctx, name)

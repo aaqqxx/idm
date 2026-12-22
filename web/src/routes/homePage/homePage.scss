@@ -260,6 +260,8 @@
 
 .modal {
   width: min(560px, 100%);
+  max-height: min(92vh, 860px);
+  overflow: auto;
   background: #121a28;
   border: 1px solid #2a384e;
   border-radius: 18px;
@@ -267,6 +269,8 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+
+  > * { flex-shrink: 0; }
 
   h2 { margin: 0; }
   p { margin: 0; color: #8ea0b8; }
@@ -299,6 +303,7 @@
 
   textarea {
     width: 100%;
+    min-height: 140px;
     resize: vertical;
     border-radius: 12px;
     border: 1px solid #2a384e;
@@ -342,5 +347,12 @@
   .task, .toolbar { flex-direction: column; align-items: stretch; }
   .hero h1 { font-size: 36px; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .modalBackdrop { padding: 12px; }
+  .modal { padding: 16px; }
   .modal .options { flex-direction: column; }
+  .modal .options input,
+  .modal .options select {
+    flex: none;
+    width: 100%;
+  }
 }

@@ -22,6 +22,10 @@ type createTaskBody struct {
 	PreferHeight       int    `json:"preferHeight"`
 	Proxy              string `json:"proxy"`
 	CookiesFromBrowser string `json:"cookiesFromBrowser"`
+	Referer            string `json:"referer"`
+	Cookie             string `json:"cookie"`
+	Username           string `json:"username"`
+	Password           string `json:"password"`
 }
 
 var cookieBrowsers = map[string]struct{}{
@@ -55,6 +59,10 @@ func (s *server) createTask(w http.ResponseWriter, r *http.Request) {
 		PreferHeight:       parsed.PreferHeight,
 		Proxy:              parsed.Proxy,
 		CookiesFromBrowser: parsed.CookiesFromBrowser,
+		Referer:            parsed.Referer,
+		Cookie:             parsed.Cookie,
+		Username:           parsed.Username,
+		Password:           parsed.Password,
 	})
 	if err != nil {
 		writeAPIError(w, err)
@@ -77,6 +85,10 @@ type parsedCreateTask struct {
 	PreferHeight       int
 	Proxy              string
 	CookiesFromBrowser string
+	Referer            string
+	Cookie             string
+	Username           string
+	Password           string
 }
 
 func parseCreateTask(body createTaskBody) (parsedCreateTask, error) {
@@ -118,6 +130,32 @@ func parseCreateTask(body createTaskBody) (parsedCreateTask, error) {
 			return parsedCreateTask{}, errString("cookiesFromBrowser is not a supported browser")
 		}
 	}
+	referer := strings.TrimSpace(body.Referer)
+	if referer != "" {
+		ref, rerr := url.Parse(referer)
+		rscheme := ""
+		if rerr == nil {
+			rscheme = strings.ToLower(ref.Scheme)
+		}
+		if rerr != nil || ref.Host == "" || (rscheme != "http" && rscheme != "https") || len(referer) > 2048 {
+			return parsedCreateTask{}, errString("referer must be an http or https URL")
+		}
+	}
+	if strings.ContainsAny(body.Cookie, "\r\n") || strings.ContainsAny(body.Username, "\r\n") || strings.ContainsAny(body.Password, "\r\n") || strings.ContainsAny(body.Referer, "\r\n") {
+		return parsedCreateTask{}, errString("referer, cookie, username, or password contains a line break")
+	}
+	cookie := strings.TrimSpace(body.Cookie)
+	username := strings.TrimSpace(body.Username)
+	password := body.Password
+	if len(cookie) > 8192 {
+		return parsedCreateTask{}, errString("cookie is too long")
+	}
+	if len(username) > 256 || len(password) > 256 {
+		return parsedCreateTask{}, errString("username or password is too long")
+	}
+	if password != "" && username == "" {
+		return parsedCreateTask{}, errString("password requires a username")
+	}
 	return parsedCreateTask{
 		URL:                parsed.String(),
 		MaxConnections:     body.MaxConnections,
@@ -125,6 +163,10 @@ func parseCreateTask(body createTaskBody) (parsedCreateTask, error) {
 		PreferHeight:       body.PreferHeight,
 		Proxy:              proxy,
 		CookiesFromBrowser: browser,
+		Referer:            referer,
+		Cookie:             cookie,
+		Username:           username,
+		Password:           password,
 	}, nil
 }
 
