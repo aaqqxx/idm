@@ -57,15 +57,21 @@ func (t *Throttle) Take(ctx context.Context, n int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	need := float64(n)
-	if need > float64(t.burst) {
-		need = float64(t.burst)
-	}
-
-	for {
-		wait := t.reserve(need)
+	// A read can be larger than the bucket. Account for every byte, in
+	// burst-sized slices, so the long-run rate stays at the configured cap.
+	left := float64(n)
+	for left > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		take := left
+		if take > float64(t.burst) {
+			take = float64(t.burst)
+		}
+		wait := t.reserve(take)
 		if wait <= 0 {
-			return nil
+			left -= take
+			continue
 		}
 		// Cap the sleep so a long wait still observes cancellation promptly.
 		if wait > 250*time.Millisecond {
@@ -79,6 +85,7 @@ func (t *Throttle) Take(ctx context.Context, n int) error {
 		case <-timer.C:
 		}
 	}
+	return nil
 }
 
 // reserve refills the bucket from elapsed time and consumes need tokens if
