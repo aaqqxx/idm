@@ -77,11 +77,16 @@ function matchesFilter(task, filter) {
   return true;
 }
 
+function knownTotal(meta) {
+  const total = Number(meta.total || meta.size);
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
 function percentOf(task, meta) {
   if (statusOf(task) === "Success") return 100;
+  const total = knownTotal(meta);
   const pct = Number(meta.percent);
-  if (Number.isFinite(pct)) return Math.max(0, Math.min(100, pct));
-  const total = Number(meta.total);
+  if (total > 0 && Number.isFinite(pct) && pct > 0) return Math.max(0, Math.min(100, pct));
   const completed = Number(meta.completed);
   if (total > 0 && Number.isFinite(completed)) {
     return Math.max(0, Math.min(100, (completed / total) * 100));
@@ -540,6 +545,8 @@ function HomePage() {
             const status = statusOf(task);
             const pct = percentOf(task, meta);
             const eta = formatEta(meta["eta-seconds"]);
+            const total = knownTotal(meta);
+            const unknownSize = total === 0 && status !== "Success";
             return (
               <li key={task.id} className={`task status-${status}`}>
                 <div className="taskMain">
@@ -549,14 +556,14 @@ function HomePage() {
                     <span className={`badge badge-${status}`}>{statusLabel(status)}</span>
                   </div>
                   <p className="url" title={task.url}>{task.url}</p>
-                  <div className="bar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} role="progressbar">
-                    <span style={{ width: `${pct}%` }} />
+                  <div className={unknownSize && status === "Downloading" ? "bar unknown" : "bar"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={unknownSize ? undefined : Math.round(pct)} role="progressbar">
+                    <span style={{ width: unknownSize ? "35%" : `${pct}%` }} />
                   </div>
                   <div className="meta">
-                    <span>{Math.round(pct)}%</span>
+                    <span>{unknownSize ? "大小未知" : `${Math.round(pct)}%`}</span>
                     <span>
                       {formatBytes(meta.completed || (status === "Success" ? meta.size : 0))}
-                      {meta.total || meta.size ? ` / ${formatBytes(meta.total || meta.size)}` : ""}
+                      {total > 0 ? ` / ${formatBytes(total)}` : ""}
                     </span>
                     {status === "Downloading" && <span>{formatSpeed(meta["speed-bps"])}</span>}
                     {status === "Downloading" && eta && <span>剩余 {eta}</span>}
