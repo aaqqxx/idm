@@ -61,9 +61,14 @@ type Engine struct {
 	// DialTimeout bounds TCP/TLS establishment per connection.
 	DialTimeout string `yaml:"dial_timeout"`
 
-	// MaxBytesPerSecond caps the aggregate transfer rate. Zero means
-	// unlimited.
+	// MaxBytesPerSecond caps the aggregate transfer rate of one task. Zero
+	// means unlimited.
 	MaxBytesPerSecond int64 `yaml:"max_bytes_per_second"`
+
+	// MaxActiveDownloads is how many tasks may transfer at once. Further
+	// tasks stay pending and start when a slot frees. Zero becomes the
+	// default.
+	MaxActiveDownloads int `yaml:"max_active_downloads"`
 
 	// NoOverwrite picks a unique destination name instead of replacing an
 	// existing file.
@@ -125,6 +130,7 @@ func DefaultEngine() Engine {
 		DialTimeout:    "15s",
 
 		MaxBytesPerSecond:  0,
+		MaxActiveDownloads: 3,
 		NoOverwrite:        false,
 		DisablePreallocate: false,
 
@@ -176,6 +182,9 @@ func (e Engine) Normalize() Engine {
 	}
 	if e.DialTimeout == "" {
 		e.DialTimeout = d.DialTimeout
+	}
+	if e.MaxActiveDownloads <= 0 {
+		e.MaxActiveDownloads = d.MaxActiveDownloads
 	}
 
 	return e

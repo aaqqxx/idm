@@ -132,6 +132,29 @@ type errString string
 
 func (e errString) Error() string { return string(e) }
 
+func (s *server) queueStatus(w http.ResponseWriter, r *http.Request) {
+	token, ok := authToken(r)
+	if !ok {
+		http.Error(w, "unauthenticated", http.StatusUnauthorized)
+		return
+	}
+	snap, err := s.tasks.QueueStatus(r.Context(), token)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		Active    int `json:"active"`
+		MaxActive int `json:"maxActive"`
+		Waiting   int `json:"waiting"`
+	}{
+		Active:    snap.Active,
+		MaxActive: snap.MaxActive,
+		Waiting:   snap.Waiting,
+	})
+}
+
 func (s *server) pauseTask(w http.ResponseWriter, r *http.Request) {
 	token, ok := authToken(r)
 	if !ok {
