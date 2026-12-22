@@ -2,6 +2,7 @@ package logic
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/maxuanquang/idm/internal/configs"
@@ -10,7 +11,7 @@ import (
 
 func TestTaskOptionsRoundTrip(t *testing.T) {
 	opt := taskOptions{MaxConnections: 4, MaxBytesPerSecond: 800000}
-	if got := taskOptionsFromMetadata(opt.metadataJSON()); got != opt {
+	if got := taskOptionsFromMetadata(opt.metadataJSON()); !reflect.DeepEqual(got, opt) {
 		t.Fatalf("round trip = %+v", got)
 	}
 	if (taskOptions{}).metadataJSON() != "{}" {
@@ -113,7 +114,7 @@ func TestSnapshotMetadataKeepsRequestAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := taskOptionsFromMetadata(raw); got != want {
+	if got := taskOptionsFromMetadata(raw); !reflect.DeepEqual(got, want) {
 		t.Fatalf("options = %+v raw=%s", got, raw)
 	}
 }

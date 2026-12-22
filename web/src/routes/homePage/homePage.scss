@@ -317,6 +317,10 @@
     min-height: 88px;
   }
 
+  textarea.cookieBox[rows="3"] {
+    min-height: 72px;
+  }
+
   .cookieFile {
     display: flex;
     align-items: center;

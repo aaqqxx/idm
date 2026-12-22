@@ -200,6 +200,7 @@ function HomePage() {
   const [cookieFileName, setCookieFileName] = useState("");
   const [username, setUsername] = useState(saved.username || "");
   const [password, setPassword] = useState("");
+  const [mirrors, setMirrors] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -322,8 +323,11 @@ function HomePage() {
     return { speed, active, paused, done, failed };
   }, [downloadTaskList]);
 
-  function createOne(url) {
+  function createOne(url, backupUrls) {
     const body = { downloadType: "HTTP", url };
+    if (backupUrls && backupUrls.length > 0) {
+      body.mirrors = backupUrls;
+    }
     const rate = Number(rateKbps);
     if (Number.isFinite(rate) && rate > 0) {
       body.maxBytesPerSecond = Math.round(rate * 1024);
@@ -395,16 +399,33 @@ function HomePage() {
       setMessage("填写密码时需要同时填写用户名。");
       return;
     }
+    const backupUrls = splitUrls(mirrors);
+    if (backupUrls.length > 0 && batch.length !== 1) {
+      setError(true);
+      setMessage("备用地址只用于单个链接。一次下多个文件时请留空。");
+      return;
+    }
+    if (backupUrls.length > 8) {
+      setError(true);
+      setMessage("备用地址最多 8 个。");
+      return;
+    }
+    if (backupUrls.some((url) => !acceptedURL(url))) {
+      setError(true);
+      setMessage("备用地址只接受 http、https、ftp、ftps 链接。");
+      return;
+    }
     setSubmitting(true);
     setError(false);
     setMessage("");
-    const results = await Promise.all(batch.map((url) => createOne(url)));
+    const results = await Promise.all(batch.map((url) => createOne(url, backupUrls)));
     const failures = batch.filter((_, index) => results[index]);
     const created = batch.length - failures.length;
     setSubmitting(false);
     loadTasks();
     if (failures.length === 0) {
       setUrls("");
+      setMirrors("");
       setCookie("");
       setCookieFileName("");
       setPassword("");
@@ -628,6 +649,8 @@ function HomePage() {
                     {meta["has-cookie"] ? <span>已带 Cookie</span> : null}
                     {meta.username ? <span>{meta.username}</span> : null}
                     {meta["has-password"] ? <span>已带密码</span> : null}
+                    {Array.isArray(meta.mirrors) && meta.mirrors.length > 0 ? <span>备用 {meta.mirrors.length}</span> : null}
+                    {meta["mirror-note"] ? <span>{meta["mirror-note"]}</span> : null}
                     {meta.active ? <span>{meta.active} 连接</span> : null}
                     {meta.segments ? <span>{meta.segments} 分段</span> : null}
                     {meta.error ? <span className="errorText">{String(meta.error)}</span> : null}
@@ -785,6 +808,17 @@ function HomePage() {
                 autoComplete="new-password"
               />
             </div>
+            <textarea
+              className="cookieBox"
+              value={mirrors}
+              onChange={(event) => {
+                setMirrors(event.target.value);
+                setMessage("");
+                setError(false);
+              }}
+              placeholder={"备用地址，每行一个。主地址失败后按顺序换源，只用于单个链接。"}
+              rows={3}
+            />
             <textarea
               ref={urlBox}
               value={urls}

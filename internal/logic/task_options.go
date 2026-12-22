@@ -21,15 +21,17 @@ const (
 // taskOptions are per-task limits captured at create time. Zero or empty
 // means "use the server default".
 type taskOptions struct {
-	MaxConnections     int    `json:"max-connections,omitempty"`
-	MaxBytesPerSecond  int64  `json:"max-bytes-per-second,omitempty"`
-	PreferHeight       int    `json:"prefer-height,omitempty"`
-	Proxy              string `json:"proxy,omitempty"`
-	CookiesFromBrowser string `json:"cookies-from-browser,omitempty"`
-	Referer            string `json:"referer,omitempty"`
-	Cookie             string `json:"cookie,omitempty"`
-	Username           string `json:"username,omitempty"`
-	Password           string `json:"password,omitempty"`
+	MaxConnections     int      `json:"max-connections,omitempty"`
+	MaxBytesPerSecond  int64    `json:"max-bytes-per-second,omitempty"`
+	PreferHeight       int      `json:"prefer-height,omitempty"`
+	Proxy              string   `json:"proxy,omitempty"`
+	CookiesFromBrowser string   `json:"cookies-from-browser,omitempty"`
+	Referer            string   `json:"referer,omitempty"`
+	Cookie             string   `json:"cookie,omitempty"`
+	Username           string   `json:"username,omitempty"`
+	Password           string   `json:"password,omitempty"`
+	Mirrors            []string `json:"mirrors,omitempty"`
+	MirrorNote         string   `json:"mirror-note,omitempty"`
 }
 
 func taskOptionsFromMetadata(raw string) taskOptions {
@@ -69,6 +71,12 @@ func (o taskOptions) jsonObject() map[string]any {
 	}
 	if o.Password != "" {
 		out["password"] = o.Password
+	}
+	if len(o.Mirrors) > 0 {
+		out["mirrors"] = o.Mirrors
+	}
+	if o.MirrorNote != "" {
+		out["mirror-note"] = o.MirrorNote
 	}
 	return out
 }
