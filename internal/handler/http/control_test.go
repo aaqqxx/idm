@@ -1,6 +1,9 @@
 package http
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseCreateTaskAcceptsProtocolsAndOptions(t *testing.T) {
 	got, err := parseCreateTask(createTaskBody{
@@ -29,6 +32,18 @@ func TestParseCreateTaskAcceptsProtocolsAndOptions(t *testing.T) {
 	if got.Referer != "https://example.com/page" || got.Cookie != "session=abc" || got.Username != "alice" || got.Password != "secret" {
 		t.Fatalf("auth = %+v", got)
 	}
+
+	netscape := "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tabc\n"
+	fileTask, err := parseCreateTask(createTaskBody{
+		URL:    "https://www.youtube.com/watch?v=abc",
+		Cookie: netscape,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileTask.Cookie != strings.TrimSpace(netscape) {
+		t.Fatalf("netscape cookie = %q", fileTask.Cookie)
+	}
 }
 
 func TestParseCreateTaskRejects(t *testing.T) {
@@ -40,6 +55,7 @@ func TestParseCreateTaskRejects(t *testing.T) {
 		{URL: "https://example.com/a", MaxConnections: 33},
 		{URL: "https://example.com/a", Referer: "ftp://example.com/page"},
 		{URL: "https://example.com/a", Cookie: "session=abc\r\nX-Injected: 1"},
+		{URL: "https://example.com/a", Cookie: "# Netscape HTTP Cookie File\n"},
 		{URL: "https://example.com/a", Password: "secret"},
 		{URL: "https://example.com/a", Username: "alice\n", Password: "secret"},
 	}

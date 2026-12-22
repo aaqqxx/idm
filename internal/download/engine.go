@@ -71,6 +71,13 @@ type Progress struct {
 	// segmented transfers it mirrors Completed; for stream downloads it is
 	// the real unit of progress.
 	Bytes int64
+
+	// Name is a human title discovered while the transfer is running, such as
+	// a YouTube video title. Empty means the queue should keep its fallback.
+	Name string
+
+	// Stage is a short status for multi-step transfers, e.g. "正在合并音视频".
+	Stage string
 }
 
 // Result summarises a completed transfer.

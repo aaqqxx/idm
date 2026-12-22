@@ -65,7 +65,10 @@ func (o RequestOptions) apply(req *http.Request) {
 		req.Header.Set("Referer", o.Referer)
 	}
 	if len(o.Cookies) > 0 {
-		req.Header.Set("Cookie", strings.Join(o.Cookies, "; "))
+		header := CookieHeaderForURL(strings.Join(o.Cookies, "; "), req.URL.String())
+		if header != "" {
+			req.Header.Set("Cookie", header)
+		}
 	}
 	for name, value := range o.Headers {
 		req.Header.Set(name, value)

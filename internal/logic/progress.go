@@ -12,6 +12,8 @@ type ProgressSnapshot struct {
 	ETASeconds int64   `json:"eta-seconds"`
 	Active     int     `json:"active"`
 	Segments   int     `json:"segments"`
+	RemoteName string  `json:"remote-name,omitempty"`
+	Stage      string  `json:"stage,omitempty"`
 }
 
 func progressSnapshot(p download.Progress) ProgressSnapshot {
@@ -34,5 +36,7 @@ func progressSnapshot(p download.Progress) ProgressSnapshot {
 		ETASeconds: eta,
 		Active:     p.Active,
 		Segments:   p.Segments,
+		RemoteName: p.Name,
+		Stage:      p.Stage,
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/maxuanquang/idm/internal/download"
 	"github.com/maxuanquang/idm/internal/generated/grpc/idm"
 	"github.com/maxuanquang/idm/internal/logic"
 	"google.golang.org/grpc/codes"
@@ -141,14 +142,29 @@ func parseCreateTask(body createTaskBody) (parsedCreateTask, error) {
 			return parsedCreateTask{}, errString("referer must be an http or https URL")
 		}
 	}
-	if strings.ContainsAny(body.Cookie, "\r\n") || strings.ContainsAny(body.Username, "\r\n") || strings.ContainsAny(body.Password, "\r\n") || strings.ContainsAny(body.Referer, "\r\n") {
-		return parsedCreateTask{}, errString("referer, cookie, username, or password contains a line break")
+	if strings.ContainsAny(body.Username, "\r\n") || strings.ContainsAny(body.Password, "\r\n") || strings.ContainsAny(body.Referer, "\r\n") {
+		return parsedCreateTask{}, errString("referer, username, or password contains a line break")
 	}
 	cookie := strings.TrimSpace(body.Cookie)
 	username := strings.TrimSpace(body.Username)
 	password := body.Password
-	if len(cookie) > 8192 {
-		return parsedCreateTask{}, errString("cookie is too long")
+	if strings.ContainsRune(cookie, 0) {
+		return parsedCreateTask{}, errString("cookie contains an invalid character")
+	}
+	if download.LooksLikeNetscapeCookies(cookie) {
+		if len(cookie) > 256*1024 {
+			return parsedCreateTask{}, errString("cookie file is too long")
+		}
+		if !download.HasNetscapeCookieRows(cookie) {
+			return parsedCreateTask{}, errString("cookie file has no usable cookies")
+		}
+	} else {
+		if strings.ContainsAny(cookie, "\r\n") {
+			return parsedCreateTask{}, errString("cookie contains a line break")
+		}
+		if len(cookie) > 8192 {
+			return parsedCreateTask{}, errString("cookie is too long")
+		}
 	}
 	if len(username) > 256 || len(password) > 256 {
 		return parsedCreateTask{}, errString("username or password is too long")

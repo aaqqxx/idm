@@ -62,7 +62,7 @@ download:
     # Request customisation for gated downloads (CDN Referer, cookies, auth):
     referer: "" # e.g. "https://example.com/page"
     headers: {} # e.g. {"X-Api-Key": "..."} (Range/Content-Length are rejected)
-    cookies: [] # e.g. ["session=abc123"]
+    cookies: [] # e.g. ["session=abc123"] or a Netscape cookies.txt blob
     username: "" # HTTP Basic Auth
     password: ""
     # Adaptive streaming (HLS/DASH) support:
