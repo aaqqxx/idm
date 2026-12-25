@@ -23,6 +23,11 @@ func TestProgressSnapshot(t *testing.T) {
 	if got.SpeedBps != 100 || got.Active != 4 || got.Segments != 8 {
 		t.Fatalf("snapshot = %+v", got)
 	}
+
+	named := progressSnapshot(download.Progress{Completed: 1, Total: 2, Name: "Demo Title.mp4", Stage: "正在下载视频"})
+	if named.RemoteName != "Demo Title.mp4" || named.Stage != "正在下载视频" {
+		t.Fatalf("named snapshot = %+v", named)
+	}
 }
 
 func TestProgressSnapshotUnknownSize(t *testing.T) {

@@ -25,7 +25,17 @@ function displayName(task, meta) {
     return meta["remote-name"];
   }
   try {
-    const base = new URL(task.url).pathname.split("/").filter(Boolean).pop();
+    const parsed = new URL(task.url);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "youtu.be") {
+      const id = parsed.pathname.split("/").filter(Boolean)[0];
+      if (id) return id;
+    }
+    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+      const id = parsed.searchParams.get("v");
+      if (id) return id;
+    }
+    const base = parsed.pathname.split("/").filter(Boolean).pop();
     return decodeURIComponent(base || task.url);
   } catch {
     return task.url;
@@ -187,6 +197,7 @@ function HomePage() {
   const [cookiesFromBrowser, setCookiesFromBrowser] = useState(saved.cookiesFromBrowser || "");
   const [referer, setReferer] = useState(saved.referer || "");
   const [cookie, setCookie] = useState("");
+  const [cookieFileName, setCookieFileName] = useState("");
   const [username, setUsername] = useState(saved.username || "");
   const [password, setPassword] = useState("");
   const [message, setMessage] = useState("");
@@ -395,6 +406,7 @@ function HomePage() {
     if (failures.length === 0) {
       setUrls("");
       setCookie("");
+      setCookieFileName("");
       setPassword("");
       setError(false);
       setMessage("");
@@ -604,8 +616,10 @@ function HomePage() {
                       {formatBytes(meta.completed || (status === "Success" ? meta.size : 0))}
                       {total > 0 ? ` / ${formatBytes(total)}` : ""}
                     </span>
+                    {status === "Downloading" && meta.stage ? <span>{meta.stage}</span> : null}
                     {status === "Downloading" && <span>{formatSpeed(meta["speed-bps"])}</span>}
                     {status === "Downloading" && eta && <span>剩余 {eta}</span>}
+                    {Number(meta.height) > 0 && <span>{meta.height}p</span>}
                     {Number(meta["max-bytes-per-second"]) > 0 && <span>限速 {formatSpeed(meta["max-bytes-per-second"])}</span>}
                     {Number(meta["prefer-height"]) > 0 && <span>画质 {meta["prefer-height"]}p</span>}
                     {meta.proxy ? <span>代理</span> : null}
@@ -705,17 +719,49 @@ function HomePage() {
               }}
               placeholder="来源页 Referer，可留空"
             />
-            <input
-              className="proxy"
-              value={cookie}
+            <textarea
+              className="cookieBox"
+              value={cookieFileName ? "" : cookie}
               onChange={(event) => {
                 setCookie(event.target.value);
+                setCookieFileName("");
                 setMessage("");
                 setError(false);
               }}
-              placeholder="Cookie，只用于这一批"
+              placeholder={cookieFileName ? "已导入 Cookie 文件，内容已隐藏" : "Cookie，或粘贴 cookies.txt 内容，只用于这一批"}
               autoComplete="off"
+              spellCheck={false}
+              readOnly={Boolean(cookieFileName)}
             />
+            <label className="cookieFile">
+              <input
+                type="file"
+                accept=".txt,text/plain"
+                onChange={async (event) => {
+                  const file = event.target.files && event.target.files[0];
+                  event.target.value = "";
+                  if (!file) return;
+                  const text = await file.text();
+                  setCookie(text);
+                  setCookieFileName(file.name);
+                  setMessage("");
+                  setError(false);
+                }}
+              />
+              {cookieFileName ? `已导入 ${cookieFileName}` : "导入 cookies.txt"}
+            </label>
+            {cookieFileName ? (
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => {
+                  setCookie("");
+                  setCookieFileName("");
+                }}
+              >
+                清除已导入 Cookie
+              </button>
+            ) : null}
             <div className="options">
               <input
                 value={username}

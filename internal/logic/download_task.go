@@ -641,7 +641,8 @@ func (d *downloadTaskLogic) runClaimedDownload(downloadTask database.DownloadTas
 		}
 		// The first sample has no rate yet. Skip it so the queue does not
 		// sit on a 0 B/s reading, unless the transfer stays quiet.
-		if p.BytesPerS == 0 && lastProgress.IsZero() {
+		// A title or stage update is useful immediately, even before bytes move.
+		if p.BytesPerS == 0 && lastProgress.IsZero() && p.Name == "" && p.Stage == "" {
 			lastProgress = time.Now()
 			return
 		}
@@ -652,6 +653,16 @@ func (d *downloadTaskLogic) runClaimedDownload(downloadTask database.DownloadTas
 		blob, marshalErr := snapshotMetadata(progressSnapshot(p), opt)
 		if marshalErr != nil {
 			return
+		}
+		if p.Name != "" || p.Stage != "" {
+			extra := map[string]any{}
+			if p.Name != "" {
+				extra["remote-name"] = p.Name
+			}
+			if p.Stage != "" {
+				extra["stage"] = p.Stage
+			}
+			blob = mergeMetadata(blob, extra)
 		}
 		if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(dbCtx, downloadTask.DownloadTaskID, uint16(idm.DownloadStatus_Downloading), blob); updateErr != nil {
 			logger.With(zap.Error(updateErr)).Warn("failed to persist download progress")
@@ -734,7 +745,7 @@ func (d *downloadTaskLogic) markFailed(downloadTask database.DownloadTask, fileN
 	if readErr == nil {
 		base = current.Metadata
 	}
-	failMeta := mergeMetadata(base, map[string]any{"error": cause.Error(), "file-name": fileName})
+	failMeta := mergeMetadata(base, map[string]any{"error": friendlyDownloadError(cause), "file-name": fileName, "stage": ""})
 	if updateErr := d.downloadTaskDataAccessor.UpdateDownloadTask(context.Background(), downloadTask.DownloadTaskID, uint16(idm.DownloadStatus_Failed), failMeta); updateErr != nil {
 		logger.With(zap.Error(updateErr)).Error("failed to update download task status to failed")
 	}
@@ -864,4 +875,22 @@ func (d *downloadTaskLogic) GetDownloadTaskFile(ctx context.Context, in GetDownl
 		FileName:    displayName,
 		ContentType: contentType,
 	}, nil
+}
+
+func friendlyDownloadError(cause error) string {
+	if cause == nil {
+		return ""
+	}
+	msg := cause.Error()
+	for _, marker := range []string{
+		"YouTube 要求登录验证",
+		"这是私享视频",
+		"视频不可用",
+		"未安装 yt-dlp",
+	} {
+		if i := strings.Index(msg, marker); i >= 0 {
+			return msg[i:]
+		}
+	}
+	return msg
 }

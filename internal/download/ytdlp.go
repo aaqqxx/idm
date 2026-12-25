@@ -54,6 +54,13 @@ type YtDlpOptions struct {
 	Referer string
 	Cookie  string
 
+	// MaxBytesPerSecond caps yt-dlp with --limit-rate. Zero means unlimited.
+	MaxBytesPerSecond int64
+
+	// InitialTitle is shown immediately when the caller already knows the
+	// page title, for example from oEmbed.
+	InitialTitle string
+
 	// Binary overrides the yt-dlp executable. Empty means LookPath("yt-dlp")
 	// with a python -m yt_dlp fallback.
 	Binary string
@@ -85,6 +92,7 @@ var (
 		`(?i)\[download\]\s+([\d.]+)%(?:\s+of\s+~?\s*([\d.]+)\s*([KMG]?i?B))?` +
 			`(?:\s+at\s+([\d.]+)\s*([KMG]?i?B)/s)?`,
 	)
+	destinationLine = regexp.MustCompile(`(?i)^\[download\] Destination:\s+(.+)$`)
 )
 
 // YtDlpAvailable reports whether a yt-dlp binary (or python -m yt_dlp) can be
@@ -108,9 +116,11 @@ func FormatSelector(preferHeight int) string {
 	if preferHeight > 0 {
 		height = fmt.Sprintf("[height<=%d]", preferHeight)
 	}
+	// Height applies to video only. Audio streams have no height, so
+	// ba[height<=N] matches nothing and yt-dlp falls back to a muxed 360p file.
 	return fmt.Sprintf(
-		"bv*%s+ba%s/b%s/bv*%s+ba/b%s/best%s/best",
-		height, height, height, height, height, height,
+		"bv*%s+ba/b%s/bv*+ba/b/best%s/best",
+		height, height, height,
 	)
 }
 
@@ -161,21 +171,27 @@ func RunYtDlp(ctx context.Context, opts YtDlpOptions) (YtDlpResult, error) {
 	}
 
 	outtmpl := filepath.Join(spool, "media.%(ext)s")
+	titleFile := filepath.Join(spool, "title.txt")
 	args := append([]string{}, prefix...)
 	args = append(args,
 		"--no-playlist",
 		"--newline",
 		"--progress",
 		"--no-warnings",
-		"--quiet",
+		"--no-simulate",
+		"--print-to-file", "%(title)s", titleFile,
 		"-f", format,
 		"-o", outtmpl,
 		"--retries", strconv.Itoa(opts.MaxRetries),
 		"--fragment-retries", strconv.Itoa(opts.MaxRetries),
-		"--extractor-retries", "1",
+		"--extractor-retries", strconv.Itoa(opts.MaxRetries),
 		"--concurrent-fragments", strconv.Itoa(opts.Connections),
 		"--socket-timeout", strconv.Itoa(opts.IdleTimeoutSeconds),
 	)
+	args = append(args, jsRuntimeArgs()...)
+	if opts.MaxBytesPerSecond > 0 {
+		args = append(args, "--limit-rate", strconv.FormatInt(opts.MaxBytesPerSecond, 10))
+	}
 	if opts.EnableResume {
 		args = append(args, "--continue")
 	} else {
@@ -191,7 +207,15 @@ func RunYtDlp(ctx context.Context, opts YtDlpOptions) (YtDlpResult, error) {
 		args = append(args, "--add-header", "Referer:"+referer)
 	}
 	if cookie := strings.TrimSpace(opts.Cookie); cookie != "" {
-		args = append(args, "--add-header", "Cookie:"+cookie)
+		if LooksLikeNetscapeCookies(cookie) {
+			cookiePath := filepath.Join(spool, "cookies.txt")
+			if err := os.WriteFile(cookiePath, []byte(cookie), 0o600); err != nil {
+				return YtDlpResult{}, fmt.Errorf("download: write cookie file: %w", err)
+			}
+			args = append(args, "--cookies", cookiePath)
+		} else {
+			args = append(args, "--add-header", "Cookie:"+cookie)
+		}
 	}
 	if hasFFmpeg {
 		args = append(args, "--merge-output-format", "mp4")
@@ -214,21 +238,38 @@ func RunYtDlp(ctx context.Context, opts YtDlpOptions) (YtDlpResult, error) {
 	}
 
 	var (
-		mu        sync.Mutex
-		completed int64
-		total     int64
-		speed     int64
-		errLines  []string
+		mu            sync.Mutex
+		completed     int64
+		total         int64
+		speed         int64
+		finishedBytes int64
+		streamIndex   int
+		stage         = "正在解析视频"
+		title         = strings.TrimSpace(opts.InitialTitle)
+		errLines      []string
 	)
 	emit := func() {
 		if opts.Progress == nil {
 			return
 		}
 		mu.Lock()
-		p := Progress{Completed: completed, Total: total, Active: 1, BytesPerS: speed, Bytes: completed}
+		name := ""
+		if title != "" {
+			name = SafeMediaFileName(title, "mp4")
+		}
+		p := Progress{
+			Completed: completed,
+			Total:     total,
+			Active:    1,
+			BytesPerS: speed,
+			Bytes:     completed,
+			Name:      name,
+			Stage:     stage,
+		}
 		mu.Unlock()
 		opts.Progress(p)
 	}
+	emit()
 
 	var wg sync.WaitGroup
 	consume := func(r io.Reader) {
@@ -240,15 +281,45 @@ func RunYtDlp(ctx context.Context, opts YtDlpOptions) (YtDlpResult, error) {
 			if line == "" {
 				continue
 			}
+			if dest := destinationLine.FindStringSubmatch(line); dest != nil {
+				mu.Lock()
+				if streamIndex > 0 && total > 0 {
+					finishedBytes += total
+				}
+				streamIndex++
+				completed = finishedBytes
+				total = 0
+				stage = streamStage(streamIndex)
+				if title == "" {
+					title = readTitleFile(titleFile)
+				}
+				mu.Unlock()
+				emit()
+				continue
+			}
+			if strings.Contains(line, "[Merger]") || strings.Contains(line, "Merging formats") {
+				mu.Lock()
+				stage = "正在合并音视频"
+				speed = 0
+				mu.Unlock()
+				emit()
+				continue
+			}
 			pct, tot, spd, ok := parseYtDlpProgress(line)
 			if ok {
 				mu.Lock()
 				if tot > 0 {
 					total = tot
-					completed = int64(float64(tot) * pct / 100.0)
+					completed = finishedBytes + int64(float64(tot)*pct/100.0)
 				}
 				if spd > 0 {
 					speed = spd
+				}
+				if stage == "正在解析视频" {
+					stage = streamStage(max(streamIndex, 1))
+				}
+				if title == "" {
+					title = readTitleFile(titleFile)
 				}
 				mu.Unlock()
 				emit()
@@ -280,7 +351,7 @@ func RunYtDlp(ctx context.Context, opts YtDlpOptions) (YtDlpResult, error) {
 		if detail == "" {
 			detail = firstLine(waitErr.Error())
 		}
-		return YtDlpResult{}, fmt.Errorf("download: yt-dlp failed: %s", firstLine(detail))
+		return YtDlpResult{}, fmt.Errorf("download: yt-dlp failed: %s", friendlyYtDlpError(detail))
 	}
 
 	produced, err := findSpoolMedia(spool)
@@ -316,8 +387,12 @@ func RunYtDlp(ctx context.Context, opts YtDlpOptions) (YtDlpResult, error) {
 	mu.Unlock()
 	emit()
 
+	if title == "" {
+		title = readTitleFile(titleFile)
+	}
 	return YtDlpResult{
 		Path:      destName,
+		Title:     title,
 		Bytes:     st.Size(),
 		Elapsed:   time.Since(start),
 		HasFFmpeg: hasFFmpeg,
@@ -337,12 +412,64 @@ func resolveYtDlp(override string) (bin string, prefix []string, err error) {
 	if p, lookErr := exec.LookPath("yt-dlp.exe"); lookErr == nil {
 		return p, nil, nil
 	}
-	for _, py := range []string{"python", "python3", "py"} {
-		if p, lookErr := exec.LookPath(py); lookErr == nil {
+	if home, homeErr := os.UserHomeDir(); homeErr == nil {
+		for _, name := range []string{"yt-dlp", "yt-dlp.exe"} {
+			candidate := filepath.Join(home, ".local", "bin", name)
+			if st, statErr := os.Stat(candidate); statErr == nil && !st.IsDir() {
+				return candidate, nil, nil
+			}
+		}
+	}
+	for _, py := range []string{"python3", "python", "py"} {
+		p, lookErr := exec.LookPath(py)
+		if lookErr != nil {
+			continue
+		}
+		check := exec.Command(p, "-c", "import yt_dlp")
+		if check.Run() == nil {
 			return p, []string{"-m", "yt_dlp"}, nil
 		}
 	}
 	return "", nil, errYtDlpMissing
+}
+
+func jsRuntimeArgs() []string {
+	if _, err := exec.LookPath("deno"); err == nil {
+		return nil
+	}
+	if p, err := exec.LookPath("node"); err == nil {
+		return []string{"--js-runtimes", "node:" + p}
+	}
+	return nil
+}
+
+func streamStage(index int) string {
+	if index <= 1 {
+		return "正在下载视频"
+	}
+	return "正在下载音频"
+}
+
+func readTitleFile(path string) string {
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(blob))
+}
+
+func friendlyYtDlpError(detail string) string {
+	lower := strings.ToLower(detail)
+	switch {
+	case strings.Contains(lower, "not a bot") || strings.Contains(detail, "Sign in to confirm"):
+		return "YouTube 要求登录验证，当前网络被判定为机器人。可导入 cookies.txt，或选择浏览器 Cookie 后重试。"
+	case strings.Contains(lower, "private video"):
+		return "这是私享视频，需要有权限的账号 Cookie。"
+	case strings.Contains(lower, "video unavailable"):
+		return "视频不可用，可能已删除或受地区限制。"
+	default:
+		return firstLine(detail)
+	}
 }
 
 func parseYtDlpProgress(line string) (pct float64, total, speed int64, ok bool) {

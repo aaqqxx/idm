@@ -312,6 +312,23 @@
     padding: 12px;
     font: inherit;
   }
+
+  .cookieBox {
+    min-height: 88px;
+  }
+
+  .cookieFile {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #c5d2e4;
+    font-size: 14px;
+    cursor: pointer;
+
+    input {
+      max-width: 220px;
+    }
+  }
 }
 
 .kind {

@@ -299,6 +299,10 @@ func (h *httpDownloader) downloadVideoPage(
 	logger *zap.Logger,
 ) (map[string]any, error) {
 	var lastLog time.Time
+	title := download.LookupPageTitle(ctx, h.url)
+	if title != "" && h.onProgress != nil {
+		h.onProgress(download.Progress{Name: download.SafeMediaFileName(title, "mp4"), Stage: "正在解析视频", Active: 1})
+	}
 
 	res, err := download.RunYtDlp(ctx, download.YtDlpOptions{
 		URL:                h.url,
@@ -312,6 +316,8 @@ func (h *httpDownloader) downloadVideoPage(
 		CookiesFromBrowser: eng.CookiesFromBrowser,
 		Referer:            eng.Referer,
 		Cookie:             strings.Join(eng.Cookies, "; "),
+		MaxBytesPerSecond:  eng.MaxBytesPerSecond,
+		InitialTitle:       title,
 		Binary:             eng.YtDlpBinary,
 		SinkFactory: func(ctx context.Context, name string) (download.Sink, error) {
 			return h.files.Sink(ctx, name)
@@ -339,22 +345,31 @@ func (h *httpDownloader) downloadVideoPage(
 	})
 	if err != nil {
 		logger.With(zap.Error(err)).Error("video-page download failed")
-		return nil, fmt.Errorf("video-page download %s: %w", h.url, err)
+		return nil, err
+	}
+	if res.Title != "" {
+		title = res.Title
 	}
 
 	logger.Info("video-page download complete",
 		zap.Int64("bytes", res.Bytes),
 		zap.Bool("has_ffmpeg", res.HasFFmpeg),
 		zap.Duration("elapsed", res.Elapsed),
+		zap.String("title", title),
 	)
 
-	return map[string]any{
-		MetadataKeyFileName:  fileName,
-		MetadataKeyKind:      "video-page",
-		MetadataKeySize:      res.Bytes,
-		MetadataKeyElapsedMS: res.Elapsed.Milliseconds(),
-		MetadataKeyHasFFmpeg: res.HasFFmpeg,
-	}, nil
+	meta := map[string]any{
+		HTTPMetadataKeyContentType: "video/mp4",
+		MetadataKeyFileName:        fileName,
+		MetadataKeyKind:            "video-page",
+		MetadataKeySize:            res.Bytes,
+		MetadataKeyElapsedMS:       res.Elapsed.Milliseconds(),
+		MetadataKeyHasFFmpeg:       res.HasFFmpeg,
+	}
+	if title != "" {
+		meta[MetadataKeyRemoteName] = download.SafeMediaFileName(title, "mp4")
+	}
+	return meta, nil
 }
 
 // downloadStream fetches an HLS or DASH presentation into a single local file.
