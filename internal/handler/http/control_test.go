@@ -44,6 +44,17 @@ func TestParseCreateTaskAcceptsProtocolsAndOptions(t *testing.T) {
 	if fileTask.Cookie != strings.TrimSpace(netscape) {
 		t.Fatalf("netscape cookie = %q", fileTask.Cookie)
 	}
+
+	mirrored, err := parseCreateTask(createTaskBody{
+		URL:     "https://a.example/file.bin",
+		Mirrors: []string{"https://a.example/file.bin", " https://b.example/file.bin ", "ftp://c.example/file.bin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mirrored.Mirrors) != 2 || mirrored.Mirrors[0] != "https://b.example/file.bin" || mirrored.Mirrors[1] != "ftp://c.example/file.bin" {
+		t.Fatalf("mirrors = %#v", mirrored.Mirrors)
+	}
 }
 
 func TestParseCreateTaskRejects(t *testing.T) {
@@ -58,6 +69,8 @@ func TestParseCreateTaskRejects(t *testing.T) {
 		{URL: "https://example.com/a", Cookie: "# Netscape HTTP Cookie File\n"},
 		{URL: "https://example.com/a", Password: "secret"},
 		{URL: "https://example.com/a", Username: "alice\n", Password: "secret"},
+		{URL: "https://example.com/a", Mirrors: []string{"sftp://files.example/a"}},
+		{URL: "https://example.com/a", Mirrors: []string{"https://b.example/1", "https://b.example/2", "https://b.example/3", "https://b.example/4", "https://b.example/5", "https://b.example/6", "https://b.example/7", "https://b.example/8", "https://b.example/9"}},
 	}
 	for _, body := range cases {
 		if _, err := parseCreateTask(body); err == nil {

@@ -33,6 +33,7 @@ type DownloadTaskDataAccessor interface {
 	GetDownloadTaskListOfAccount(ctx context.Context, accountID, offset, limit uint64) ([]DownloadTask, error)
 	GetDownloadTaskCountOfAccount(ctx context.Context, accountID uint64) (uint64, error)
 	UpdateDownloadTask(ctx context.Context, downloadTaskID uint64, downloadStatus uint16, metadata string) error
+	RetargetDownloadTask(ctx context.Context, downloadTaskID uint64, downloadURL string, downloadStatus uint16, metadata string) error
 	UpdateFailedDownloadTaskStatusToPending(ctx context.Context) error
 	DeleteDownloadTask(ctx context.Context, downloadTaskID uint64) error
 	WithDatabaseTransaction(database Database) DownloadTaskDataAccessor
@@ -165,6 +166,31 @@ func (d *downloadTaskDataAccessor) UpdateDownloadTask(ctx context.Context, downl
 		return result.Error
 	}
 
+	return nil
+}
+
+// RetargetDownloadTask points a task at another URL and replaces its status
+// and metadata together. Mirror failover uses this so a progress write cannot
+// leave the old address in place.
+func (d *downloadTaskDataAccessor) RetargetDownloadTask(ctx context.Context, downloadTaskID uint64, downloadURL string, downloadStatus uint16, metadata string) error {
+	logger := utils.LoggerWithContext(ctx, d.logger).With(zap.Uint64("downloadTaskID", downloadTaskID))
+
+	downloadTask, err := d.GetDownloadTaskForUpdate(ctx, downloadTaskID)
+	if err != nil {
+		return err
+	}
+	downloadTask.DownloadURL = downloadURL
+	if downloadStatus != 0 {
+		downloadTask.DownloadStatus = downloadStatus
+	}
+	if metadata != "" {
+		downloadTask.Metadata = metadata
+	}
+	result := d.database.Save(&downloadTask)
+	if result.Error != nil {
+		logger.With(zap.Error(result.Error)).Error("failed to retarget download task")
+		return result.Error
+	}
 	return nil
 }
 

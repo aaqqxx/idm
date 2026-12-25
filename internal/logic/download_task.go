@@ -66,6 +66,7 @@ type CreateDownloadTaskInput struct {
 	Cookie             string
 	Username           string
 	Password           string
+	Mirrors            []string
 }
 
 type CreateDownloadTaskOutput struct {
@@ -228,6 +229,7 @@ func (d *downloadTaskLogic) CreateDownloadTask(ctx context.Context, in CreateDow
 			Cookie:             strings.TrimSpace(in.Cookie),
 			Username:           strings.TrimSpace(in.Username),
 			Password:           in.Password,
+			Mirrors:            cleanMirrors(in.URL, in.Mirrors),
 		}
 		createdDownloadTask, err = d.downloadTaskDataAccessor.WithDatabaseTransaction(tx).CreateDownloadTask(ctx, database.DownloadTask{
 			OfAccountID:    accountID,
@@ -739,6 +741,9 @@ func (d *downloadTaskLogic) runClaimedDownload(downloadTask database.DownloadTas
 }
 
 func (d *downloadTaskLogic) markFailed(downloadTask database.DownloadTask, fileName string, cause error) {
+	if d.tryNextMirror(downloadTask.DownloadTaskID, fileName, cause) {
+		return
+	}
 	logger := d.logger.With(zap.Uint64("download_task_id", downloadTask.DownloadTaskID))
 	current, readErr := d.downloadTaskDataAccessor.GetDownloadTask(context.Background(), downloadTask.DownloadTaskID)
 	base := downloadTask.Metadata

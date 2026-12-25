@@ -16,17 +16,18 @@ import (
 )
 
 type createTaskBody struct {
-	DownloadType       string `json:"downloadType"`
-	URL                string `json:"url"`
-	MaxConnections     int    `json:"maxConnections"`
-	MaxBytesPerSecond  int64  `json:"maxBytesPerSecond"`
-	PreferHeight       int    `json:"preferHeight"`
-	Proxy              string `json:"proxy"`
-	CookiesFromBrowser string `json:"cookiesFromBrowser"`
-	Referer            string `json:"referer"`
-	Cookie             string `json:"cookie"`
-	Username           string `json:"username"`
-	Password           string `json:"password"`
+	DownloadType       string   `json:"downloadType"`
+	URL                string   `json:"url"`
+	MaxConnections     int      `json:"maxConnections"`
+	MaxBytesPerSecond  int64    `json:"maxBytesPerSecond"`
+	PreferHeight       int      `json:"preferHeight"`
+	Proxy              string   `json:"proxy"`
+	CookiesFromBrowser string   `json:"cookiesFromBrowser"`
+	Referer            string   `json:"referer"`
+	Cookie             string   `json:"cookie"`
+	Username           string   `json:"username"`
+	Password           string   `json:"password"`
+	Mirrors            []string `json:"mirrors"`
 }
 
 var cookieBrowsers = map[string]struct{}{
@@ -64,6 +65,7 @@ func (s *server) createTask(w http.ResponseWriter, r *http.Request) {
 		Cookie:             parsed.Cookie,
 		Username:           parsed.Username,
 		Password:           parsed.Password,
+		Mirrors:            parsed.Mirrors,
 	})
 	if err != nil {
 		writeAPIError(w, err)
@@ -90,6 +92,7 @@ type parsedCreateTask struct {
 	Cookie             string
 	Username           string
 	Password           string
+	Mirrors            []string
 }
 
 func parseCreateTask(body createTaskBody) (parsedCreateTask, error) {
@@ -172,6 +175,10 @@ func parseCreateTask(body createTaskBody) (parsedCreateTask, error) {
 	if password != "" && username == "" {
 		return parsedCreateTask{}, errString("password requires a username")
 	}
+	mirrors, err := parseMirrors(parsed.String(), body.Mirrors)
+	if err != nil {
+		return parsedCreateTask{}, err
+	}
 	return parsedCreateTask{
 		URL:                parsed.String(),
 		MaxConnections:     body.MaxConnections,
@@ -183,7 +190,44 @@ func parseCreateTask(body createTaskBody) (parsedCreateTask, error) {
 		Cookie:             cookie,
 		Username:           username,
 		Password:           password,
+		Mirrors:            mirrors,
 	}, nil
+}
+
+func parseDownloadURL(raw string) (string, error) {
+	parsed, err := url.ParseRequestURI(strings.TrimSpace(raw))
+	scheme := ""
+	if err == nil {
+		scheme = strings.ToLower(parsed.Scheme)
+	}
+	if err != nil || parsed.Host == "" || (scheme != "http" && scheme != "https" && scheme != "ftp" && scheme != "ftps") {
+		return "", errString("url must be http, https, ftp, or ftps")
+	}
+	return parsed.String(), nil
+}
+
+func parseMirrors(primary string, raw []string) ([]string, error) {
+	if len(raw) > 8 {
+		return nil, errString("at most 8 backup urls")
+	}
+	out := make([]string, 0, len(raw))
+	seen := map[string]struct{}{primary: {}}
+	for _, item := range raw {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		normalized, err := parseDownloadURL(item)
+		if err != nil {
+			return nil, errString("backup url must be http, https, ftp, or ftps")
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+	return out, nil
 }
 
 type errString string

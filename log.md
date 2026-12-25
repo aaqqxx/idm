@@ -345,3 +345,24 @@
 - `configs/local.yaml`、`README.md`（修改）
 
 关联需求：服务端与桌面端能力对齐（粘贴 YouTube 链接即可下）
+
+---
+
+## 2026-12-23 01:00 · AI助手
+
+**变更概要（备用地址自动换源）**
+
+- 新建下载可以为单个链接填写最多 8 个备用地址。
+- 主地址失败后，任务改用下一个备用地址重新排队。换源前丢掉上一处的半成品和断点，避免把两个源的字节拼在一起。
+- 磁盘写满或没有写权限时不换源，失败原因仍指向本机磁盘。
+- 队列显示剩余备用地址数量，以及「已换用备用地址」。
+
+受影响文件（相对路径）：
+
+- `internal/logic/mirrors.go`、`internal/logic/mirrors_test.go`（新增）
+- `internal/logic/download_task.go`、`internal/logic/task_options.go`、`internal/logic/task_options_test.go`（修改）
+- `internal/dataaccess/database/download_task.go`（修改）
+- `internal/handler/http/control.go`、`internal/handler/http/control_test.go`（修改）
+- `web/src/routes/homePage/homePage.jsx`、`web/src/routes/homePage/homePage.scss`（修改）
+
+关联需求：一个地址挂了不代表文件没了，备用地址自动接力
