@@ -358,15 +358,19 @@ func (f *ftpFetcher) fetch(ctx context.Context, slot int, seg *Segment) error {
 
 		n, rerr := readWithIdle(data, buf[:want], f.opts.IdleTimeout)
 		if n > 0 {
-			if f.throt != nil {
-				if terr := f.throt.Take(ctx, n); terr != nil {
+			written, done, reassigned, werr := seg.Commit(f.sink.WriterAt(), buf[:n])
+			if werr != nil {
+				return fmt.Errorf("ftp: write segment %d: %w", seg.ID, werr)
+			}
+			if written > 0 && f.throt != nil {
+				if terr := f.throt.Take(ctx, written); terr != nil {
 					return terr
 				}
 			}
-			if _, werr := f.sink.WriterAt().WriteAt(buf[:n], off); werr != nil {
-				return fmt.Errorf("ftp: write segment %d: %w", seg.ID, werr)
+			if reassigned {
+				return errSegmentReassigned
 			}
-			if seg.Advance(int64(n)) {
+			if done {
 				seg.MarkDone()
 				return nil
 			}
