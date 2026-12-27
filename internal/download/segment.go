@@ -2,6 +2,7 @@ package download
 
 import (
 	"errors"
+	"io"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,11 @@ type Segment struct {
 	done     atomic.Bool
 	finished atomic.Int64 // UnixNano of completion; 0 until done
 	started  atomic.Int64 // UnixNano when first claimed; 0 if never
+
+	// writeMu serialises a payload write against a live split. The reader may
+	// have pulled bytes past the old end; only the prefix that still belongs
+	// to this span is committed, and the tail owner fetches the rest.
+	writeMu sync.Mutex
 }
 
 // SegmentState is the plain, copyable projection of a Segment used for
@@ -125,7 +131,8 @@ func (s *Segment) EndAt() int64 { return s.end.Load() }
 func (s *Segment) OffsetAt() int64 { return s.off.Load() }
 
 // Advance records n freshly written bytes and reports whether the span
-// completed.
+// completed. Callers that write payload must use Commit so a concurrent
+// split cannot move the offset past the live end.
 func (s *Segment) Advance(n int64) bool {
 	for {
 		o := s.off.Load()
@@ -137,6 +144,32 @@ func (s *Segment) Advance(n int64) bool {
 			return o+n > e
 		}
 	}
+}
+
+// Commit writes buf at the span's current offset and stops at the live end.
+// Bytes the reader fetched past a split are discarded. reassigned means the
+// span no longer owns the offset, so the caller must stop without retrying.
+func (s *Segment) Commit(w io.WriterAt, buf []byte) (written int, done bool, reassigned bool, err error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	off := s.off.Load()
+	end := s.end.Load()
+	if off > end {
+		return 0, false, true, nil
+	}
+	n := int64(len(buf))
+	if off+n-1 > end {
+		n = end - off + 1
+	}
+	if n <= 0 {
+		return 0, false, true, nil
+	}
+	if _, err := w.WriteAt(buf[:n], off); err != nil {
+		return 0, false, false, err
+	}
+	s.off.Store(off + n)
+	return int(n), off+n > end, false, nil
 }
 
 // Remaining is the number of bytes still to fetch for this segment.
@@ -344,57 +377,113 @@ func (t *SegmentTable) Claim(slot int) (*Segment, error) {
 	return best, nil
 }
 
-// SplitFor carves the tail off the largest outstanding span so an idle
-// connection gets real work. This is the dynamic segmentation step: the span
-// map grows at runtime instead of being fixed at start.
+// SplitFor carves the tail off the span that will finish last and gives it
+// to an idle connection. A span another worker is still streaming is fair
+// game: Commit stops that worker at the new end, and the idle connection
+// fetches the tail on its own request. The cut is placed so both sides are
+// expected to finish together when speeds are known.
 func (t *SegmentTable) SplitFor(slot int, minUnit int64) (*Segment, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	var victim *Segment
-	for _, s := range t.segments {
-		if s.IsDone() {
-			continue
-		}
-		// Never split a span another worker is actively streaming: shrinking
-		// its End mid-flight would race with its writes. Only unowned spans or
-		// the caller's own span are candidates.
-		if s.Owner != 0 && s.Owner != slot {
-			continue
-		}
-		if s.Remaining() < minUnit*2 {
-			continue
-		}
-		if victim == nil || s.Remaining() > victim.Remaining() {
-			victim = s
-		}
-	}
+	victim := t.slowestSplitCandidateLocked(minUnit)
 	if victim == nil {
 		return nil, ErrNoWork
 	}
-
-	rem := victim.Remaining()
-	half := rem / 2
-	if half < minUnit {
-		half = minUnit
-	}
-	// The tail starts here; the head keeps [Offset, splitAt-1].
-	splitAt := victim.off.Load() + (rem - half)
-	curEnd := victim.end.Load()
-	if splitAt <= victim.off.Load() || splitAt > curEnd {
+	tail, ok := t.splitTailLocked(victim, minUnit)
+	if !ok {
 		return nil, ErrNoWork
+	}
+	tail.Owner = slot
+	tail.MarkStarted()
+	return tail, nil
+}
+
+// slowestSplitCandidateLocked picks the unfinished span whose remaining work
+// will take the longest. A span with no speed sample yet is scored at the
+// typical speed of the others, so byte counts and seconds are not compared.
+func (t *SegmentTable) slowestSplitCandidateLocked(minUnit int64) *Segment {
+	now := time.Now()
+	typical := t.typicalSpeedLocked(nil, now)
+	var victim *Segment
+	var longest float64
+	for _, s := range t.segments {
+		if s.IsDone() || s.Remaining() < minUnit*2 {
+			continue
+		}
+		rem := float64(s.Remaining())
+		speed := s.Throughput(now)
+		if speed <= 0 {
+			speed = typical
+		}
+		score := rem
+		if speed > 0 {
+			score = rem / speed
+		}
+		if victim == nil || score > longest || (score == longest && s.Remaining() > victim.Remaining()) {
+			victim = s
+			longest = score
+		}
+	}
+	return victim
+}
+
+func (t *SegmentTable) typicalSpeedLocked(except *Segment, now time.Time) float64 {
+	var sum float64
+	var n int
+	for _, s := range t.segments {
+		if s == except || s.IsDone() {
+			continue
+		}
+		if sp := s.Throughput(now); sp > 0 {
+			sum += sp
+			n++
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	return sum / float64(n)
+}
+
+// splitTailLocked shrinks victim and returns the new tail. The caller holds
+// t.mu. victim.writeMu keeps a concurrent Commit from writing past the cut.
+func (t *SegmentTable) splitTailLocked(victim *Segment, minUnit int64) (*Segment, bool) {
+	victim.writeMu.Lock()
+	defer victim.writeMu.Unlock()
+
+	off := victim.off.Load()
+	curEnd := victim.end.Load()
+	rem := curEnd - off + 1
+	if rem < minUnit*2 {
+		return nil, false
+	}
+
+	now := time.Now()
+	own := victim.Throughput(now)
+	fresh := t.typicalSpeedLocked(victim, now)
+	share := 0.5
+	if own > 0 && fresh > 0 {
+		share = own / (own + fresh)
+	}
+	head := int64(float64(rem) * share)
+	if head < minUnit {
+		head = minUnit
+	}
+	if rem-head < minUnit {
+		head = rem - minUnit
+	}
+	splitAt := off + head
+	if splitAt <= off || splitAt > curEnd {
+		return nil, false
 	}
 
 	tail := NewSegment(t.nextID, splitAt, curEnd)
 	t.nextID++
-	tail.Owner = slot
-	tail.MarkStarted()
-
 	victim.end.Store(splitAt - 1)
 	t.segments = append(t.segments, tail)
 	sort.SliceStable(t.segments, func(i, j int) bool { return t.segments[i].Start < t.segments[j].Start })
-
-	return tail, nil
+	return tail, true
 }
 
 // EnsureSpans grows the span map so at least want spans are claimable. It

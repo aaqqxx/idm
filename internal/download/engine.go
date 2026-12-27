@@ -394,9 +394,9 @@ func (e *Engine) spawn(ctx context.Context, wg *sync.WaitGroup, slot int) {
 	}()
 }
 
-// worker is the per-connection loop. It claims work, fetches it, and on
-// completion tries to steal a neighbour's tail before going idle. That last
-// step is what keeps a straggler from dominating wall-clock time.
+// worker is the per-connection loop. It claims work, fetches it, and when
+// nothing is free it splits the span that will finish last. That hand-off
+// keeps one slow connection from dominating wall-clock time.
 //
 // A worker only returns when the transfer is complete, cancelled, or stopped.
 // If it temporarily finds nothing claimable (every span is owned and none is
@@ -410,8 +410,11 @@ func (e *Engine) worker(ctx context.Context, slot int) {
 
 		seg, err := e.table.Claim(slot)
 		if err != nil {
-			// Nothing unowned. Try to take over a slow neighbour's small tail.
+			// Nothing unowned. A released tail is cheapest; otherwise split
+			// the span that will finish last, including one still in flight.
 			if tail, terr := e.table.StealTail(slot, e.opts.MinWorkUnit); terr == nil {
+				seg = tail
+			} else if tail, terr := e.table.SplitFor(slot, e.opts.MinWorkUnit); terr == nil {
 				seg = tail
 			} else {
 				if e.table.IsComplete() {
@@ -573,21 +576,22 @@ func (e *Engine) fetchHTTPSegment(ctx context.Context, slot int, seg *Segment) e
 			lastByte = time.Now()
 			watchdog.Reset(e.opts.IdleTimeout)
 
-			if _, werr := e.sink.WriterAt().WriteAt(readBuf[:n], off); werr != nil {
+			written, done, reassigned, werr := seg.Commit(e.sink.WriterAt(), readBuf[:n])
+			if werr != nil {
 				return fmt.Errorf("download: write segment %d: %w", seg.ID, werr)
 			}
-			e.written.Add(int64(n))
-			// Throttle after the write: the bucket then reflects bytes that
-			// actually landed, and a stalled server never burns tokens.
-			if takeErr := e.opts.Throttle.Take(segCtx, n); takeErr != nil {
-				return takeErr
+			if written > 0 {
+				e.written.Add(int64(written))
+				// Throttle after the write: the bucket then reflects bytes that
+				// actually landed, and a stalled server never burns tokens.
+				if takeErr := e.opts.Throttle.Take(segCtx, written); takeErr != nil {
+					return takeErr
+				}
 			}
-			if seg.Advance(int64(n)) {
-				seg.MarkDone()
-				return nil
+			if reassigned {
+				return errSegmentReassigned
 			}
-			// If the boundary moved while we were reading, stop cleanly here.
-			if seg.OffsetAt() >= seg.EndAt()+1 {
+			if done {
 				seg.MarkDone()
 				return nil
 			}

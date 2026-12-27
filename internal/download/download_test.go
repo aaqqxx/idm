@@ -113,7 +113,7 @@ func TestStealTailRefusesLiveOwner(t *testing.T) {
 }
 
 // SplitFor grows the segment map at runtime: an idle connection carves the
-// tail off the largest unowned span.
+// tail off the span that will finish last.
 func TestSplitFor(t *testing.T) {
 	const size = 4 << 20
 	table := NewSegmentTable(size, 10*1024, 1)
@@ -143,6 +143,92 @@ func TestSplitFor(t *testing.T) {
 	}
 	if tail.Remaining() <= 0 {
 		t.Fatal("tail should carry work")
+	}
+}
+
+// An idle connection may split a span another worker is still streaming.
+// The live owner keeps the head; the idle slot receives the tail.
+func TestSplitForLiveOwner(t *testing.T) {
+	const size = 4 << 20
+	table := NewSegmentTable(size, 10*1024, 1)
+	seg, err := table.Claim(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail, err := table.SplitFor(2, 256*1024)
+	if err != nil {
+		t.Fatalf("SplitFor live owner: %v", err)
+	}
+	if tail.Owner != 2 {
+		t.Fatalf("tail owner = %d, want 2", tail.Owner)
+	}
+	if seg.EndAt()+1 != tail.Start {
+		t.Fatalf("head end %d and tail start %d are not adjacent", seg.EndAt(), tail.Start)
+	}
+	if seg.Remaining() < 256*1024 || tail.Remaining() < 256*1024 {
+		t.Fatalf("split left a short side: head %d tail %d", seg.Remaining(), tail.Remaining())
+	}
+}
+
+type sliceWriter []byte
+
+func (s sliceWriter) WriteAt(p []byte, off int64) (int, error) {
+	copy(s[off:], p)
+	return len(p), nil
+}
+
+// Commit must drop bytes the reader fetched past a split, so the tail owner
+// is the only writer of that range.
+func TestCommitStopsAtShrunkEnd(t *testing.T) {
+	const size = 1024
+	buf := make(sliceWriter, size)
+	seg := NewSegment(0, 0, size-1)
+	seg.MarkStarted()
+
+	payload := make([]byte, size)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	written, done, reassigned, err := seg.Commit(buf, payload[:400])
+	if err != nil || reassigned || done || written != 400 {
+		t.Fatalf("first commit: written=%d done=%v reassigned=%v err=%v", written, done, reassigned, err)
+	}
+
+	table := &SegmentTable{size: size, minChunk: 64, nextID: 1, segments: []*Segment{seg}}
+	seg.Owner = 1
+	tail, err := table.SplitFor(2, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seg.EndAt() >= int64(size-1) {
+		t.Fatal("live split should shrink the owner end")
+	}
+
+	written, done, reassigned, err = seg.Commit(buf, payload[400:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reassigned {
+		t.Fatal("owner still had a head to finish")
+	}
+	if !done {
+		t.Fatal("commit should finish the shrunk head")
+	}
+	if int64(written) != seg.EndAt()-400+1 {
+		t.Fatalf("written %d past shrunk end %d", written, seg.EndAt())
+	}
+	if seg.OffsetAt() != seg.EndAt()+1 {
+		t.Fatalf("offset %d passed end %d", seg.OffsetAt(), seg.EndAt())
+	}
+	for i := 0; i <= int(seg.EndAt()); i++ {
+		if buf[i] != payload[i] {
+			t.Fatalf("byte %d = %d, want %d", i, buf[i], payload[i])
+		}
+	}
+	for i := int(tail.Start); i < size; i++ {
+		if buf[i] != 0 {
+			t.Fatalf("tail byte %d was written by the head owner", i)
+		}
 	}
 }
 
